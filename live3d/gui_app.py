@@ -1,13 +1,13 @@
-"""Consumer-Grade Modern Windows 11 Dark GUI for Live 3D NPU (CustomTkinter).
+"""Flagship Multi-Language Consumer Windows 11 Dark GUI for Live 3D NPU (CustomTkinter).
 
-Features:
-  - Sleek dark-mode Windows 11 sidebar layout with 4 tabs:
-      1. 顯示與來源  (One-click ZIMO M1 / XREAL Aura presets, WGC window picker, monitors)
-      2. 3D 景深調校 (Live Depth + Auto-Depth, Pop-out distance + Auto-Convergence sliders)
-      3. 熱鍵設定    (Interactive one-click recorder for all 14 global hotkeys)
-      4. 系統與模型  (Start with Windows, Tray options, One-click NPU model build wizard)
-  - Real-time parameter sync: moving sliders updates an active Live 3D session immediately!
-  - Full system tray integration + global toggle hotkey (default Alt+G).
+Highlights:
+  - Instant Zero-Restart Multi-Language UI (Auto OS Detection + 繁體中文 / English / 日本語 /
+    한국어 / 简体中文 / Español / Deutsch) with native CJK & Latin Windows typography.
+  - Universal Dual-Vendor Pure-NPU support: AMD Ryzen AI (XDNA / XDNA 2) & Intel Core Ultra
+    (Intel® AI Boost NPU) with live hardware diagnostics & 1-click NPU benchmark/cache warmup.
+  - "Windows is meant to be used in 3D": defaults to Spatial 3D Desktop (`wgc_monitor`) +
+    Auto-Follow Active Window (`wgc_active`), UI Text Clarity Guard, 120Hz Depth-Snapped
+    3D Spatial Cursor, 3 instant Scene Profiles, and all 17 customizable global hotkeys.
 """
 from __future__ import annotations
 
@@ -16,17 +16,30 @@ import sys
 import threading
 from pathlib import Path
 from tkinter import messagebox
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import customtkinter as ctk
 
-from live3d.hotkeys import ACTION_SPECS, DEFAULT_HOTKEYS, merge_hotkeys, tk_event_to_hotkey
+from live3d.hotkeys import (
+    ACTION_SPECS,
+    DEFAULT_HOTKEYS,
+    get_action_label,
+    merge_hotkeys,
+    tk_event_to_hotkey,
+)
+from live3d.i18n import (
+    SUPPORTED_LANGUAGES,
+    get_language_pref,
+    get_ui_font,
+    set_language,
+    tr,
+)
 from live3d.npu_pipeline import Live3DParams
 from live3d.runtime_paths import (
     get_app_data_dir,
     get_data_path,
     get_resource_path,
-    register_ryzen_ai_dll_dirs,
+    register_npu_dll_dirs,
 )
 from live3d.win32_display import (
     GlobalHotkeyListener,
@@ -42,67 +55,66 @@ from live3d.win32_system import (
     set_startup_enabled,
 )
 
-# Design Palette (Consumer Dark Theme)
-BG_APP = "#0F172A"
-BG_SIDEBAR = "#111C33"
+# Consumer Windows 11 Slate & Cyan Palette
+BG_APP = "#0B1120"
+BG_SIDEBAR = "#0F172A"
 BG_CARD = "#1E293B"
+BG_SUBCARD = "#0F172A"
 ACCENT = "#0EA5E9"
 ACCENT_HOVER = "#0284C7"
 SUCCESS = "#10B981"
+WARNING = "#F59E0B"
 DANGER = "#EF4444"
 DANGER_HOVER = "#DC2626"
+TEXT_PRIMARY = "#F8FAFC"
 TEXT_MUTED = "#94A3B8"
-FONT_FAMILY = "Microsoft JhengHei UI"
+
+# Quality preset -> relative model path
+QUALITY_MODEL_MAP: Dict[str, Tuple[str, str]] = {
+    "desktop_hd": ("models/da2_small_224x392.onnx", "models/mpi_stereo_1280x720_p13.onnx"),
+    "zimo_m1": ("models/da2_small_224x392.onnx", "models/mpi_stereo_960x540_p13.onnx"),
+    "aura": ("models/da2_small_224x392.onnx", "models/mpi_stereo_960x600_p13.onnx"),
+    "fast": ("models/da2_small_224x392.onnx", "models/mpi_stereo_640x360_p11.onnx"),
+}
 
 
-def _discover_models(prefix: str) -> List[str]:
-    found: List[str] = []
-    seen: set[str] = set()
-    for base in (get_app_data_dir() / "models", Path("models")):
-        if not base.exists():
-            continue
-        for p in sorted(base.glob(f"{prefix}*.onnx")):
-            if p.name.endswith("_ctx.onnx"):
-                continue
-            s = str(p)
-            if p.name not in seen:
-                seen.add(p.name)
-                found.append(s)
-    return found
-
-
-def _model_status_text(path_str: str) -> tuple[str, str]:
-    p = Path(path_str)
+def _model_status_badge(path_str: str) -> Tuple[str, str]:
+    p = get_data_path(path_str)
     if not p.exists():
-        alt = get_data_path(path_str)
-        if alt.exists():
-            p = alt
-    if not p.exists():
-        return ("尚未建置", "#F59E0B")
-    ctx = p.with_name(f"{p.stem}_ctx.onnx")
-    if ctx.exists():
-        return ("NPU 已預編譯 (秒開)", SUCCESS)
-    return ("ONNX 就緒 (首次啟動編譯)", ACCENT)
+        raw = Path(path_str)
+        if raw.exists():
+            p = raw
+        else:
+            return (tr("model_missing"), WARNING)
+
+    cache_dir = get_app_data_dir() / "npu_cache"
+    ctx_beside = p.with_name(f"{p.stem}_ctx.onnx")
+    ctx_cached = cache_dir / f"{p.stem}_bf16_ctx.onnx"
+    ov_cache = cache_dir / "openvino_npu"
+    has_ov_blob = ov_cache.exists() and any(ov_cache.glob("*.blob"))
+    if ctx_beside.exists() or ctx_cached.exists() or has_ov_blob:
+        return (tr("model_precompiled"), SUCCESS)
+    return (tr("model_ready"), ACCENT)
 
 
 class Live3DConsumerApp(ctk.CTk):
-    """Main Consumer Desktop Application Window."""
+    """Multi-language Consumer Desktop Application Window."""
 
-    def __init__(self, start_minimized: bool = False) -> None:
-        register_ryzen_ai_dll_dirs()
+    def __init__(self, start_minimized: bool = False, instance_guard=None) -> None:
+        register_npu_dll_dirs()
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         super().__init__()
 
         self.saved = load_settings()
+        set_language(self.saved.get("language", "auto"))
         self.hotkeys: Dict[str, str] = merge_hotkeys(self.saved.get("hotkeys"))
 
-        self.title("Live 3D NPU — AMD XDNA 2 即時 2D 轉 3D")
-        self.geometry("860x640")
-        self.minsize(820, 600)
+        self.title(tr("app_window_title"))
+        self.geometry("940x680")
+        self.minsize(880, 620)
         self.configure(fg_color=BG_APP)
 
-        # Apply branded .ico if present
         ico = get_resource_path("assets/app.ico")
         if ico.exists() and sys.platform == "win32":
             try:
@@ -117,18 +129,30 @@ class Live3DConsumerApp(ctk.CTk):
         self._toggle_listener: Optional[GlobalHotkeyListener] = None
         self._recording_action: Optional[str] = None
         self._hk_buttons: Dict[str, ctk.CTkButton] = {}
+        self._slider_val_labels: List[Tuple[ctk.CTkLabel, ctk.DoubleVar, str]] = []
+        self._profile_btns: Dict[str, ctk.CTkButton] = {}
+        self._active_tab: str = "home"
+        self._root_container: Optional[ctk.CTkFrame] = None
+        self._last_diag_text: str = ""
 
-        # Live shared parameters object (sliders mutate this directly so changes apply live!)
+        # Shared live parameters (mutating updates active 3D session in real time)
+        osd_default = self.saved.get("osd_mode")
+        if not osd_default:
+            osd_default = "toast" if self.saved.get("show_osd", True) else "off"
+
         self.live_params = Live3DParams(
+            scene_profile=self.saved.get("scene_profile", "desktop"),
             auto_depth=self.saved.get("auto_depth", True),
-            strength=float(self.saved.get("strength", 0.90)),
+            strength=float(self.saved.get("strength", 0.65)),
             auto_convergence=self.saved.get("auto_convergence", True),
-            pop_out_bias=float(self.saved.get("pop_out_bias", 0.14)),
-            max_pop_out=float(self.saved.get("max_pop_out", 0.50)),
+            pop_out_bias=float(self.saved.get("pop_out_bias", 0.08)),
+            max_pop_out=float(self.saved.get("max_pop_out", 0.36)),
             window_violation_guard=self.saved.get("window_violation_guard", True),
+            ui_text_protection=self.saved.get("ui_text_protection", True),
             subtitle_guard=self.saved.get("subtitle_guard", True),
-            show_osd=self.saved.get("show_osd", True),
+            osd_mode=osd_default,
             stereo_cursor=self.saved.get("stereo_cursor", True),
+            cursor_cloak=self.saved.get("cursor_cloak", False),
             output_mode=self.saved.get("output_mode", "half_sbs"),
             depth_stride=int(self.saved.get("depth_stride", 1)),
         )
@@ -136,25 +160,32 @@ class Live3DConsumerApp(ctk.CTk):
         self.monitors: List[MonitorInfo] = list_monitors()
         self.mon_labels: List[str] = [m.label for m in self.monitors]
 
-        # Build UI
         self._init_vars()
         self._build_layout()
         self._show_tab("home")
 
-        # System tray & global toggle hotkey
+        # System Tray & Global Start/Stop Hotkey
         self.tray = SystemTrayController(
             on_toggle_live=self.toggle_live,
             on_show_window=self.show_window,
             on_quit=self.quit_app,
             is_running_fn=lambda: self._is_live,
             toggle_hotkey=self.hotkeys.get("toggle_live", "Alt+G"),
+            get_profile_fn=lambda: self.live_params.scene_profile,
+            on_select_profile=lambda prof: self.after(0, lambda p=prof: self._apply_scene_profile(p)),
         )
         self.tray.start()
         self._rebind_toggle_hotkey()
         self._refresh_cta_labels()
 
+        if instance_guard is not None and hasattr(instance_guard, "set_on_second_instance"):
+            instance_guard.set_on_second_instance(self.show_window)
+
         self.protocol("WM_DELETE_WINDOW", self._on_close_button)
         self.bind("<KeyPress>", self._on_global_key_record)
+
+        # Kick off non-blocking background NPU hardware scan
+        self.after(250, self._refresh_npu_diagnostics_async)
 
         if start_minimized or self.saved.get("start_minimized", False):
             self.withdraw()
@@ -164,9 +195,25 @@ class Live3DConsumerApp(ctk.CTk):
         i = max(1, min(int(idx_1based), len(self.mon_labels))) - 1
         return self.mon_labels[i]
 
+    def _infer_quality_key(self, stereo_path: str) -> str:
+        low = stereo_path.lower()
+        if "1280x720" in low:
+            return "desktop_hd"
+        if "960x600" in low:
+            return "aura"
+        if "640x360" in low:
+            return "fast"
+        return "zimo_m1"
+
     def _init_vars(self) -> None:
         s = self.saved
-        self.cap_mode_var = ctk.StringVar(value=s.get("capture_mode", "wgc_window"))
+        # Default out-of-the-box to wgc_monitor (Full Spatial 3D Desktop!)
+        raw_cap = s.get("capture_mode", "wgc_monitor")
+        if raw_cap == "wgc":
+            raw_cap = "wgc_window" if s.get("window_name") else "wgc_monitor"
+
+        self.lang_code_var = ctk.StringVar(value=s.get("language", get_language_pref()))
+        self.cap_mode_var = ctk.StringVar(value=raw_cap)
         self.window_var = ctk.StringVar(value=s.get("window_name", ""))
         self.cap_mon_var = ctk.StringVar(value=self._safe_mon(s.get("capture_monitor", 1)))
         self.out_mon_var = ctk.StringVar(value=self._safe_mon(s.get("output_monitor", len(self.monitors))))
@@ -175,6 +222,7 @@ class Live3DConsumerApp(ctk.CTk):
         self.cap_cursor_var = ctk.BooleanVar(value=s.get("capture_cursor", False))
         self.stereo_cursor_var = ctk.BooleanVar(value=self.live_params.stereo_cursor)
         self.click_through_var = ctk.BooleanVar(value=s.get("click_through", False))
+        self.cursor_cloak_var = ctk.BooleanVar(value=self.live_params.cursor_cloak)
         self.windowed_var = ctk.BooleanVar(value=s.get("windowed_preview", False))
 
         self.auto_depth_var = ctk.BooleanVar(value=self.live_params.auto_depth)
@@ -182,17 +230,15 @@ class Live3DConsumerApp(ctk.CTk):
         self.auto_conv_var = ctk.BooleanVar(value=self.live_params.auto_convergence)
         self.pop_out_var = ctk.DoubleVar(value=self.live_params.pop_out_bias)
         self.max_pop_var = ctk.DoubleVar(value=self.live_params.max_pop_out)
+        self.ui_text_guard_var = ctk.BooleanVar(value=self.live_params.ui_text_protection)
         self.edge_guard_var = ctk.BooleanVar(value=self.live_params.window_violation_guard)
         self.sub_guard_var = ctk.BooleanVar(value=self.live_params.subtitle_guard)
-        self.osd_var = ctk.BooleanVar(value=self.live_params.show_osd)
+        self.osd_mode_var = ctk.StringVar(value=self.live_params.osd_mode)
 
-        depth_default = str(get_app_data_dir() / "models" / "da2_small_224x392.onnx")
-        stereo_default = str(get_app_data_dir() / "models" / "mpi_stereo_960x540_p13.onnx")
-        d_list = _discover_models("da2_small_") or [depth_default]
-        st_list = _discover_models("mpi_stereo_") or [stereo_default]
-
-        self.depth_model_var = ctk.StringVar(value=s.get("depth_model", d_list[0]))
-        self.stereo_model_var = ctk.StringVar(value=s.get("stereo_model", st_list[0]))
+        default_d, default_s = QUALITY_MODEL_MAP["zimo_m1"]
+        self.depth_model_var = ctk.StringVar(value=s.get("depth_model", default_d))
+        self.stereo_model_var = ctk.StringVar(value=s.get("stereo_model", default_s))
+        self.quality_var = ctk.StringVar(value=self._infer_quality_key(self.stereo_model_var.get()))
         self.backend_var = ctk.StringVar(value=s.get("backend", "npu"))
         self.stride_var = ctk.BooleanVar(value=(self.live_params.depth_stride == 2))
 
@@ -200,49 +246,75 @@ class Live3DConsumerApp(ctk.CTk):
         self.start_min_var = ctk.BooleanVar(value=s.get("start_minimized", True))
         self.close_tray_var = ctk.BooleanVar(value=s.get("close_to_tray", True))
 
-    # ================= Layout =================
+    # ================= Dynamic Layout & Instant Language Switch =================
+    def _on_language_selected(self, display_name: str) -> None:
+        code_map = {label: code for code, label in SUPPORTED_LANGUAGES}
+        chosen = code_map.get(display_name, "auto")
+        self.lang_code_var.set(chosen)
+        set_language(chosen)
+        self.title(tr("app_window_title"))
+        self._persist_settings()
+
+        # Zero-restart in-place UI rebuild preserving active tab & running session
+        cur_tab = self._active_tab
+        self._build_layout()
+        self._show_tab(cur_tab)
+        self._refresh_cta_labels()
+        if self._last_diag_text:
+            self._refresh_npu_diagnostics_async()
+
     def _build_layout(self) -> None:
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        if self._root_container is not None:
+            self._root_container.destroy()
+
+        self._hk_buttons.clear()
+        self._slider_val_labels.clear()
+        self._profile_btns.clear()
+        font_name = get_ui_font()
+
+        root_box = ctk.CTkFrame(self, fg_color=BG_APP, corner_radius=0)
+        root_box.pack(fill="both", expand=True)
+        root_box.grid_columnconfigure(1, weight=1)
+        root_box.grid_rowconfigure(0, weight=1)
+        self._root_container = root_box
 
         # --- Sidebar ---
-        sidebar = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color=BG_SIDEBAR)
+        sidebar = ctk.CTkFrame(root_box, width=238, corner_radius=0, fg_color=BG_SIDEBAR)
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
 
         ctk.CTkLabel(
             sidebar,
             text="Live 3D NPU",
-            font=(FONT_FAMILY, 22, "bold"),
-            text_color="#F8FAFC",
-        ).pack(padx=20, pady=(24, 2), anchor="w")
+            font=(font_name, 22, "bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(padx=20, pady=(22, 2), anchor="w")
 
         ctk.CTkLabel(
             sidebar,
-            text="AMD XDNA 2 純 NPU 引擎",
-            font=(FONT_FAMILY, 11),
+            text=tr("app_subtitle"),
+            font=(font_name, 11),
             text_color=ACCENT,
-        ).pack(padx=20, pady=(0, 14), anchor="w")
+        ).pack(padx=20, pady=(0, 12), anchor="w")
 
-        # Live status pill
         self.status_badge = ctk.CTkLabel(
             sidebar,
-            text="● 待命中 (0% GPU)",
-            font=(FONT_FAMILY, 12, "bold"),
-            fg_color="#1E293B",
+            text=tr("status_standby"),
+            font=(font_name, 12, "bold"),
+            fg_color=BG_CARD,
             text_color=TEXT_MUTED,
             corner_radius=12,
             height=30,
         )
-        self.status_badge.pack(fill="x", padx=18, pady=(0, 16))
+        self.status_badge.pack(fill="x", padx=18, pady=(0, 14))
 
         # Navigation buttons
         self._nav_buttons: Dict[str, ctk.CTkButton] = {}
         nav_items = [
-            ("home", "📺  顯示與擷取"),
-            ("tuning", "🎚️  3D 景深與匯聚"),
-            ("hotkeys", "⌨️  自訂全部熱鍵"),
-            ("system", "⚙️  系統與 NPU 模型"),
+            ("home", tr("nav_home")),
+            ("tuning", tr("nav_tuning")),
+            ("hotkeys", tr("nav_hotkeys")),
+            ("system", tr("nav_system")),
         ]
         for key, text in nav_items:
             btn = ctk.CTkButton(
@@ -251,45 +323,72 @@ class Live3DConsumerApp(ctk.CTk):
                 anchor="w",
                 height=40,
                 corner_radius=10,
-                font=(FONT_FAMILY, 13, "bold"),
+                font=(font_name, 13, "bold"),
                 fg_color="transparent",
-                hover_color="#1E293B",
+                hover_color=BG_CARD,
                 command=lambda k=key: self._show_tab(k),
             )
             btn.pack(fill="x", padx=14, pady=3)
             self._nav_buttons[key] = btn
 
-        # Bottom CTA area
         spacer = ctk.CTkFrame(sidebar, fg_color="transparent")
         spacer.pack(fill="both", expand=True)
 
+        # Live Language Switcher in Sidebar
+        lang_box = ctk.CTkFrame(sidebar, fg_color="transparent")
+        lang_box.pack(fill="x", padx=16, pady=(4, 8))
+        ctk.CTkLabel(
+            lang_box,
+            text=tr("lbl_language"),
+            font=(font_name, 11),
+            text_color=TEXT_MUTED,
+        ).pack(anchor="w", pady=(0, 3))
+
+        code_to_disp = dict(SUPPORTED_LANGUAGES)
+        lang_values = [disp for _, disp in SUPPORTED_LANGUAGES]
+        cur_disp = code_to_disp.get(self.lang_code_var.get(), SUPPORTED_LANGUAGES[0][1])
+        lang_menu = ctk.CTkOptionMenu(
+            lang_box,
+            values=lang_values,
+            height=30,
+            corner_radius=8,
+            fg_color=BG_CARD,
+            button_color="#334155",
+            button_hover_color="#475569",
+            font=(font_name, 12),
+            command=self._on_language_selected,
+        )
+        lang_menu.set(cur_disp)
+        lang_menu.pack(fill="x")
+
+        # Main CTA
         self.cta_btn = ctk.CTkButton(
             sidebar,
-            text="啟動 Live 3D (Alt+G)",
+            text=tr("btn_start_live", hk="Alt+G"),
             height=46,
             corner_radius=12,
-            font=(FONT_FAMILY, 14, "bold"),
+            font=(font_name, 14, "bold"),
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             command=self.toggle_live,
         )
-        self.cta_btn.pack(fill="x", padx=16, pady=(6, 8))
+        self.cta_btn.pack(fill="x", padx=16, pady=(6, 7))
 
         ctk.CTkButton(
             sidebar,
-            text="縮小至系統匣",
-            height=32,
+            text=tr("btn_minimize_tray"),
+            height=30,
             corner_radius=8,
-            font=(FONT_FAMILY, 11),
-            fg_color="#1E293B",
+            font=(font_name, 11),
+            fg_color=BG_CARD,
             hover_color="#334155",
             text_color=TEXT_MUTED,
             command=self._on_close_button,
-        ).pack(fill="x", padx=16, pady=(0, 18))
+        ).pack(fill="x", padx=16, pady=(0, 16))
 
-        # --- Content Container ---
-        self.content = ctk.CTkFrame(self, fg_color="transparent")
-        self.content.grid(row=0, column=1, sticky="nsew", padx=20, pady=18)
+        # --- Content Area ---
+        self.content = ctk.CTkFrame(root_box, fg_color="transparent")
+        self.content.grid(row=0, column=1, sticky="nsew", padx=20, pady=16)
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(0, weight=1)
 
@@ -300,174 +399,208 @@ class Live3DConsumerApp(ctk.CTk):
             frame.grid_columnconfigure(0, weight=1)
             self._tabs[key] = frame
 
-        self._build_home_tab(self._tabs["home"])
-        self._build_tuning_tab(self._tabs["tuning"])
-        self._build_hotkeys_tab(self._tabs["hotkeys"])
-        self._build_system_tab(self._tabs["system"])
+        self._build_home_tab(self._tabs["home"], font_name)
+        self._build_tuning_tab(self._tabs["tuning"], font_name)
+        self._build_hotkeys_tab(self._tabs["hotkeys"], font_name)
+        self._build_system_tab(self._tabs["system"], font_name)
 
-    def _card(self, parent, title: str) -> ctk.CTkFrame:
+    def _card(self, parent, title: str, font_name: str) -> ctk.CTkFrame:
         card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=14)
         card.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(
             card,
             text=title,
-            font=(FONT_FAMILY, 14, "bold"),
+            font=(font_name, 13, "bold"),
             text_color="#F1F5F9",
         ).pack(anchor="w", padx=16, pady=(12, 6))
         return card
 
     def _show_tab(self, name: str) -> None:
+        self._active_tab = name
         self._recording_action = None
         self._refresh_hotkey_buttons()
         for k, frame in self._tabs.items():
             if k == name:
                 frame.tkraise()
-                self._nav_buttons[k].configure(fg_color="#1E293B", text_color="#FFFFFF")
+                self._nav_buttons[k].configure(fg_color=BG_CARD, text_color="#FFFFFF")
             else:
                 self._nav_buttons[k].configure(fg_color="transparent", text_color=TEXT_MUTED)
         if name == "system":
             self._refresh_model_status()
 
-    # ================= Tab 1: Home (Device & Capture) =================
-    def _build_home_tab(self, parent) -> None:
-        # Quick Device Presets
-        c_dev = self._card(parent, "快速裝置預設（一鍵切換輸出格式與比例）")
+    # ================= Tab 1: Spatial Desktop & Display =================
+    def _build_home_tab(self, parent, font_name: str) -> None:
+        # 1. Quick 3D Display Presets
+        c_dev = self._card(parent, tr("card_device_presets"), font_name)
         preset_row = ctk.CTkFrame(c_dev, fg_color="transparent")
-        preset_row.pack(fill="x", padx=14, pady=(2, 14))
+        preset_row.pack(fill="x", padx=14, pady=(2, 12))
 
-        ctk.CTkButton(
-            preset_row,
-            text="ZONDISION ZIMO M1\n27\" 4K 裸眼 (Half-SBS 16:9)",
-            height=54,
-            corner_radius=10,
-            font=(FONT_FAMILY, 12, "bold"),
-            fg_color="#0369A1",
-            hover_color="#0284C7",
-            command=lambda: self._apply_device_preset("zimo_m1"),
-        ).pack(side="left", fill="x", expand=True, padx=4)
+        for p_key, label_key, color in (
+            ("zimo_m1", "preset_zimo", "#0369A1"),
+            ("aura", "preset_aura", "#334155"),
+            ("anaglyph", "preset_anaglyph", "#334155"),
+        ):
+            ctk.CTkButton(
+                preset_row,
+                text=tr(label_key),
+                height=52,
+                corner_radius=10,
+                font=(font_name, 12, "bold"),
+                fg_color=color,
+                hover_color=ACCENT_HOVER if p_key == "zimo_m1" else "#475569",
+                command=lambda pk=p_key: self._apply_device_preset(pk),
+            ).pack(side="left", fill="x", expand=True, padx=4)
 
-        ctk.CTkButton(
-            preset_row,
-            text="XREAL Aura\nUSB4 直連 (Full-SBS 16:10)",
-            height=54,
-            corner_radius=10,
-            font=(FONT_FAMILY, 12, "bold"),
-            fg_color="#334155",
-            hover_color="#475569",
-            command=lambda: self._apply_device_preset("aura"),
-        ).pack(side="left", fill="x", expand=True, padx=4)
+        # 2. 3D Scene Profiles (Windows 3D Desktop / Cinema / Gaming)
+        c_prof = self._card(parent, tr("card_scene_profile"), font_name)
+        prof_row = ctk.CTkFrame(c_prof, fg_color="transparent")
+        prof_row.pack(fill="x", padx=14, pady=(2, 12))
 
-        ctk.CTkButton(
-            preset_row,
-            text="紅藍 3D 預覽\n免 3D 裝置快速測試",
-            height=54,
-            corner_radius=10,
-            font=(FONT_FAMILY, 12, "bold"),
-            fg_color="#334155",
-            hover_color="#475569",
-            command=lambda: self._apply_device_preset("anaglyph"),
-        ).pack(side="left", fill="x", expand=True, padx=4)
+        for prof_id in ("desktop", "cinema", "gaming"):
+            btn = ctk.CTkButton(
+                prof_row,
+                text=tr(f"profile_{prof_id}"),
+                height=38,
+                corner_radius=10,
+                font=(font_name, 12, "bold"),
+                command=lambda pid=prof_id: self._apply_scene_profile(pid),
+            )
+            btn.pack(side="left", fill="x", expand=True, padx=4)
+            self._profile_btns[prof_id] = btn
+        self._refresh_profile_buttons()
 
-        # Capture Card
-        c_cap = self._card(parent, "畫面擷取來源（預設 WGC）")
+        # 3. Windows 3D Spatial Capture Source
+        c_cap = self._card(parent, tr("card_capture_source"), font_name)
+
+        cap_pairs = [
+            ("wgc_monitor", tr("cap_mode_desktop")),
+            ("wgc_active", tr("cap_mode_active")),
+            ("wgc_window", tr("cap_mode_window")),
+            ("dxgi", tr("cap_mode_dxgi")),
+        ]
+        self._cap_disp_to_key = {disp: k for k, disp in cap_pairs}
+        cap_key_to_disp = {k: disp for k, disp in cap_pairs}
 
         mode_seg = ctk.CTkSegmentedButton(
             c_cap,
-            values=["WGC 指定視窗", "WGC 整個螢幕", "DXGI 整個螢幕"],
-            font=(FONT_FAMILY, 12, "bold"),
+            values=[disp for _, disp in cap_pairs],
+            font=(font_name, 12, "bold"),
             command=self._on_cap_mode_seg,
         )
-        mode_map_rev = {
-            "wgc_window": "WGC 指定視窗",
-            "wgc_monitor": "WGC 整個螢幕",
-            "dxgi": "DXGI 整個螢幕",
-        }
-        mode_seg.set(mode_map_rev.get(self.cap_mode_var.get(), "WGC 指定視窗"))
+        mode_seg.set(cap_key_to_disp.get(self.cap_mode_var.get(), cap_pairs[0][1]))
         mode_seg.pack(fill="x", padx=16, pady=(2, 10))
 
-        # Target Window Picker
         win_row = ctk.CTkFrame(c_cap, fg_color="transparent")
         win_row.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(win_row, text="目標視窗", width=74, anchor="w", font=(FONT_FAMILY, 12)).pack(side="left")
+        ctk.CTkLabel(
+            win_row, text=tr("lbl_target_window"), width=88, anchor="w", font=(font_name, 12)
+        ).pack(side="left")
         self.win_combo = ctk.CTkComboBox(
-            win_row, variable=self.window_var, values=[""], font=(FONT_FAMILY, 12)
+            win_row, variable=self.window_var, values=[""], font=(font_name, 12)
         )
         self.win_combo.pack(side="left", fill="x", expand=True, padx=(4, 8))
         ctk.CTkButton(
-            win_row, text="重整", width=66, font=(FONT_FAMILY, 12), command=self._refresh_windows
+            win_row, text=tr("btn_refresh"), width=74, font=(font_name, 12), command=self._refresh_windows
         ).pack(side="left")
         self._refresh_windows()
 
-        # Source Monitor Picker
         smon_row = ctk.CTkFrame(c_cap, fg_color="transparent")
-        smon_row.pack(fill="x", padx=16, pady=(4, 14))
-        ctk.CTkLabel(smon_row, text="來源螢幕", width=74, anchor="w", font=(FONT_FAMILY, 12)).pack(side="left")
+        smon_row.pack(fill="x", padx=16, pady=(4, 12))
+        ctk.CTkLabel(
+            smon_row, text=tr("lbl_source_monitor"), width=88, anchor="w", font=(font_name, 12)
+        ).pack(side="left")
         ctk.CTkComboBox(
             smon_row,
             variable=self.cap_mon_var,
             values=self.mon_labels,
             state="readonly",
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
         ).pack(side="left", fill="x", expand=True, padx=4)
 
-        # Output Display Card
-        c_out = self._card(parent, "3D 輸出顯示與游標防重影")
+        # 4. Output Display & Spatial Cursor
+        c_out = self._card(parent, tr("card_output_cursor"), font_name)
 
         omon_row = ctk.CTkFrame(c_out, fg_color="transparent")
         omon_row.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(omon_row, text="輸出螢幕", width=74, anchor="w", font=(FONT_FAMILY, 12)).pack(side="left")
+        ctk.CTkLabel(
+            omon_row, text=tr("lbl_output_monitor"), width=88, anchor="w", font=(font_name, 12)
+        ).pack(side="left")
         ctk.CTkComboBox(
             omon_row,
             variable=self.out_mon_var,
             values=self.mon_labels,
             state="readonly",
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
         ).pack(side="left", fill="x", expand=True, padx=4)
 
         fmt_row = ctk.CTkFrame(c_out, fg_color="transparent")
         fmt_row.pack(fill="x", padx=16, pady=6)
-        ctk.CTkLabel(fmt_row, text="立體格式", width=74, anchor="w", font=(FONT_FAMILY, 12)).pack(side="left")
+        ctk.CTkLabel(
+            fmt_row, text=tr("lbl_stereo_format"), width=88, anchor="w", font=(font_name, 12)
+        ).pack(side="left")
         ctk.CTkOptionMenu(
             fmt_row,
             variable=self.out_mode_var,
             values=["half_sbs", "full_sbs", "anaglyph"],
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._sync_live_params,
         ).pack(side="left", padx=4)
         ctk.CTkSwitch(
-            fmt_row, text="視窗預覽模式", variable=self.windowed_var, font=(FONT_FAMILY, 12)
+            fmt_row,
+            text=tr("sw_windowed_preview"),
+            variable=self.windowed_var,
+            font=(font_name, 12),
         ).pack(side="right", padx=6)
 
         sw_row = ctk.CTkFrame(c_out, fg_color="transparent")
-        sw_row.pack(fill="x", padx=16, pady=(6, 14))
+        sw_row.pack(fill="x", padx=16, pady=(4, 12))
         ctk.CTkSwitch(
             sw_row,
-            text="雙眼立體游標 (防 ZIMO M1 雙游標)",
+            text=tr("sw_stereo_cursor"),
             variable=self.stereo_cursor_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._sync_live_params,
         ).pack(anchor="w", pady=3)
         ctk.CTkSwitch(
             sw_row,
-            text="擷取來源游標 (雙螢幕：掌機螢幕→ZIMO M1 推薦)",
+            text=tr("sw_capture_cursor"),
             variable=self.cap_cursor_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
         ).pack(anchor="w", pady=3)
         ctk.CTkSwitch(
             sw_row,
-            text="穿透覆蓋 Click-Through (實驗性，預設關閉)",
+            text=tr("sw_click_through"),
             variable=self.click_through_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             text_color=TEXT_MUTED,
         ).pack(anchor="w", pady=3)
+        ctk.CTkSwitch(
+            sw_row,
+            text=tr("sw_cursor_cloak"),
+            variable=self.cursor_cloak_var,
+            font=(font_name, 12),
+            text_color=TEXT_MUTED,
+            command=self._sync_live_params,
+        ).pack(anchor="w", pady=3)
 
-    def _on_cap_mode_seg(self, value: str) -> None:
-        m = {
-            "WGC 指定視窗": "wgc_window",
-            "WGC 整個螢幕": "wgc_monitor",
-            "DXGI 整個螢幕": "dxgi",
-        }
-        self.cap_mode_var.set(m.get(value, "wgc_window"))
+    def _refresh_profile_buttons(self) -> None:
+        cur = self.live_params.scene_profile
+        for pid, btn in self._profile_btns.items():
+            if pid == cur:
+                btn.configure(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#FFFFFF")
+            else:
+                btn.configure(fg_color="#334155", hover_color="#475569", text_color="#E2E8F0")
+
+    def _apply_scene_profile(self, profile_id: str) -> None:
+        self.live_params.apply_profile(profile_id)
+        self._pull_from_live_params()
+        self._persist_settings()
+        if hasattr(self, "tray"):
+            self.tray.refresh()
+
+    def _on_cap_mode_seg(self, disp_value: str) -> None:
+        self.cap_mode_var.set(self._cap_disp_to_key.get(disp_value, "wgc_monitor"))
+        self._persist_settings()
 
     def _refresh_windows(self) -> None:
         wins = list_visible_windows()
@@ -476,15 +609,12 @@ class Live3DConsumerApp(ctk.CTk):
             self.window_var.set(wins[0])
 
     def _apply_device_preset(self, preset: str) -> None:
-        models_dir = get_app_data_dir() / "models"
         if preset == "zimo_m1":
             self.out_mode_var.set("half_sbs")
             self.windowed_var.set(False)
             self.click_through_var.set(False)
             self.stereo_cursor_var.set(True)
-            self.depth_model_var.set(str(models_dir / "da2_small_224x392.onnx"))
-            self.stereo_model_var.set(str(models_dir / "mpi_stereo_960x540_p13.onnx"))
-            # Auto-select 4K monitor if connected
+            self._set_quality_preset("zimo_m1")
             for lbl in self.mon_labels:
                 if "3840x2160" in lbl:
                     self.out_mon_var.set(lbl)
@@ -493,8 +623,8 @@ class Live3DConsumerApp(ctk.CTk):
             self.out_mode_var.set("full_sbs")
             self.windowed_var.set(False)
             self.click_through_var.set(False)
-            self.depth_model_var.set(str(models_dir / "da2_small_224x364.onnx"))
-            self.stereo_model_var.set(str(models_dir / "mpi_stereo_960x600_p13.onnx"))
+            self.stereo_cursor_var.set(True)
+            self._set_quality_preset("aura")
             for lbl in self.mon_labels:
                 if "3840x1200" in lbl or "3840x1080" in lbl:
                     self.out_mon_var.set(lbl)
@@ -507,77 +637,131 @@ class Live3DConsumerApp(ctk.CTk):
         self._persist_settings()
         self._refresh_model_status()
 
-    # ================= Tab 2: 3D Tuning (Depth & Pop-out) =================
-    def _build_tuning_tab(self, parent) -> None:
-        c_depth = self._card(parent, "Depth 深度控制（自動深度 ＋ 手動微調）")
+    # ================= Tab 2: 3D Depth, Pop-Out & Text Clarity =================
+    def _build_tuning_tab(self, parent, font_name: str) -> None:
+        c_depth = self._card(parent, tr("card_depth_ctrl"), font_name)
         ctk.CTkSwitch(
             c_depth,
-            text="啟用自動深度 (Auto-Depth：依場景景深與運鏡速度自動平衡)",
+            text=tr("sw_auto_depth"),
             variable=self.auto_depth_var,
-            font=(FONT_FAMILY, 12, "bold"),
+            font=(font_name, 12, "bold"),
             command=self._sync_live_params,
         ).pack(anchor="w", padx=16, pady=(4, 8))
-        self._add_slider(c_depth, "Depth 深度強度", self.strength_var, 0.0, 1.50, "{:.2f}")
+        self._add_slider(c_depth, tr("sl_depth_strength"), self.strength_var, 0.0, 1.50, "{:.2f}", font_name)
 
-        c_pop = self._card(parent, "Pop-out 遠近與自動匯聚（Auto-Convergence）")
+        c_pop = self._card(parent, tr("card_popout_ctrl"), font_name)
         ctk.CTkSwitch(
             c_pop,
-            text="啟用自動匯聚 (Auto-Convergence：自動鎖定畫面視覺焦點)",
+            text=tr("sw_auto_conv"),
             variable=self.auto_conv_var,
-            font=(FONT_FAMILY, 12, "bold"),
+            font=(font_name, 12, "bold"),
             command=self._sync_live_params,
         ).pack(anchor="w", padx=16, pady=(4, 8))
         self._add_slider(
-            c_pop, "Pop-out 遠近 (-退遠 / +浮出)", self.pop_out_var, -0.35, 0.35, "{:+.2f}"
+            c_pop, tr("sl_popout_bias"), self.pop_out_var, -0.35, 0.35, "{:+.2f}", font_name
         )
-        self._add_slider(c_pop, "最大出屏安全上限 (Cap)", self.max_pop_var, 0.10, 0.50, "{:.2f}")
+        self._add_slider(c_pop, tr("sl_max_popout"), self.max_pop_var, 0.10, 0.50, "{:.2f}", font_name)
 
-        c_comf = self._card(parent, "觀影舒適度與保護")
+        c_comf = self._card(parent, tr("card_comfort"), font_name)
         ctk.CTkSwitch(
             c_comf,
-            text="左右邊框衝突保護 (Window Violation Guard)",
+            text=tr("sw_ui_text_guard"),
+            variable=self.ui_text_guard_var,
+            font=(font_name, 12, "bold"),
+            command=self._sync_live_params,
+        ).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkSwitch(
+            c_comf,
+            text=tr("sw_edge_guard"),
             variable=self.edge_guard_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._sync_live_params,
         ).pack(anchor="w", padx=16, pady=4)
         ctk.CTkSwitch(
             c_comf,
-            text="底部字幕／遊戲 HUD 平面鎖定",
+            text=tr("sw_subtitle_guard"),
             variable=self.sub_guard_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._sync_live_params,
         ).pack(anchor="w", padx=16, pady=4)
-        ctk.CTkSwitch(
-            c_comf,
-            text="顯示頂部 NPU 狀態列 (HUD)",
-            variable=self.osd_var,
-            font=(FONT_FAMILY, 12),
-            command=self._sync_live_params,
-        ).pack(anchor="w", padx=16, pady=(4, 12))
+
+        osd_row = ctk.CTkFrame(c_comf, fg_color="transparent")
+        osd_row.pack(fill="x", padx=16, pady=(8, 10))
+        ctk.CTkLabel(osd_row, text=tr("lbl_osd_mode"), font=(font_name, 12)).pack(side="left")
+
+        osd_pairs = [
+            ("toast", tr("osd_toast")),
+            ("always", tr("osd_always")),
+            ("off", tr("osd_off")),
+        ]
+        self._osd_disp_to_key = {disp: k for k, disp in osd_pairs}
+        osd_key_to_disp = {k: disp for k, disp in osd_pairs}
+        self._osd_seg = ctk.CTkSegmentedButton(
+            osd_row,
+            values=[disp for _, disp in osd_pairs],
+            font=(font_name, 12),
+            command=self._on_osd_seg,
+        )
+        self._osd_seg.set(osd_key_to_disp.get(self.osd_mode_var.get(), osd_pairs[0][1]))
+        self._osd_seg.pack(side="right")
 
         ctk.CTkButton(
             c_comf,
-            text="重設為舒適預設值",
+            text=tr("btn_reset_3d"),
             fg_color="#334155",
             hover_color="#475569",
-            font=(FONT_FAMILY, 12),
-            command=self._reset_3d_defaults,
+            font=(font_name, 12),
+            command=lambda: self._apply_scene_profile("desktop"),
         ).pack(anchor="e", padx=16, pady=(0, 12))
 
-    def _add_slider(self, parent, label: str, var: ctk.DoubleVar, lo: float, hi: float, fmt: str) -> None:
+    def _on_osd_seg(self, disp_val: str) -> None:
+        self.osd_mode_var.set(self._osd_disp_to_key.get(disp_val, "toast"))
+        self._sync_live_params()
+
+    def _add_slider(
+        self,
+        parent,
+        label: str,
+        var: ctk.DoubleVar,
+        lo: float,
+        hi: float,
+        fmt: str,
+        font_name: str,
+    ) -> None:
         row = ctk.CTkFrame(parent, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=(2, 10))
         top = ctk.CTkFrame(row, fg_color="transparent")
         top.pack(fill="x")
-        ctk.CTkLabel(top, text=label, font=(FONT_FAMILY, 12)).pack(side="left")
-        val_lbl = ctk.CTkLabel(top, text=fmt.format(var.get()), font=(FONT_FAMILY, 12, "bold"), text_color=ACCENT)
+        ctk.CTkLabel(top, text=label, font=(font_name, 12)).pack(side="left")
+        val_lbl = ctk.CTkLabel(top, text=fmt.format(var.get()), font=(font_name, 12, "bold"), text_color=ACCENT)
         val_lbl.pack(side="right")
+        self._slider_val_labels.append((val_lbl, var, fmt))
 
         def _changed(v: float):
             val_lbl.configure(text=fmt.format(float(v)))
             self._sync_live_params()
 
         ctk.CTkSlider(row, from_=lo, to=hi, variable=var, command=_changed).pack(fill="x", pady=(4, 0))
+
+    def _pull_from_live_params(self) -> None:
+        """Sync UI variables back when hotkeys or scene profiles mutate `self.live_params`."""
+        p = self.live_params
+        self.auto_depth_var.set(p.auto_depth)
+        self.strength_var.set(p.strength)
+        self.auto_conv_var.set(p.auto_convergence)
+        self.pop_out_var.set(p.pop_out_bias)
+        self.max_pop_var.set(p.max_pop_out)
+        self.ui_text_guard_var.set(p.ui_text_protection)
+        self.edge_guard_var.set(p.window_violation_guard)
+        self.sub_guard_var.set(p.subtitle_guard)
+        self.osd_mode_var.set(p.osd_mode)
+        self.cursor_cloak_var.set(p.cursor_cloak)
+        for lbl, var, fmt in self._slider_val_labels:
+            try:
+                lbl.configure(text=fmt.format(float(var.get())))
+            except Exception:
+                pass
+        self._refresh_profile_buttons()
 
     def _sync_live_params(self, *_args) -> None:
         p = self.live_params
@@ -586,49 +770,42 @@ class Live3DConsumerApp(ctk.CTk):
         p.auto_convergence = bool(self.auto_conv_var.get())
         p.pop_out_bias = round(float(self.pop_out_var.get()), 2)
         p.max_pop_out = round(float(self.max_pop_var.get()), 2)
+        p.ui_text_protection = bool(self.ui_text_guard_var.get())
         p.window_violation_guard = bool(self.edge_guard_var.get())
         p.subtitle_guard = bool(self.sub_guard_var.get())
-        p.show_osd = bool(self.osd_var.get())
+        p.osd_mode = self.osd_mode_var.get()
         p.stereo_cursor = bool(self.stereo_cursor_var.get())
+        p.cursor_cloak = bool(self.cursor_cloak_var.get())
         p.output_mode = self.out_mode_var.get()
         p.depth_stride = 2 if self.stride_var.get() else 1
 
-    def _reset_3d_defaults(self) -> None:
-        self.auto_depth_var.set(True)
-        self.strength_var.set(0.90)
-        self.auto_conv_var.set(True)
-        self.pop_out_var.set(0.14)
-        self.max_pop_var.set(0.50)
-        self.edge_guard_var.set(True)
-        self.sub_guard_var.set(True)
-        self._sync_live_params()
-
-    # ================= Tab 3: Customizable Hotkeys =================
-    def _build_hotkeys_tab(self, parent) -> None:
-        card = self._card(parent, "全域熱鍵設定（點擊按鍵後直接按下想要的組合鍵）")
+    # ================= Tab 3: All 17 Customizable Global Hotkeys =================
+    def _build_hotkeys_tab(self, parent, font_name: str) -> None:
+        card = self._card(parent, tr("card_hotkeys"), font_name)
         ctk.CTkLabel(
             card,
-            text="全部 14 個動作皆支援自訂全域熱鍵；建議搭配 Alt / Ctrl / Shift 避免與遊戲按鍵衝突（按 ESC 取消該次錄製）。",
-            font=(FONT_FAMILY, 11),
+            text=tr("hotkeys_desc"),
+            font=(font_name, 11),
             text_color=TEXT_MUTED,
-            wraplength=540,
+            wraplength=600,
             justify="left",
         ).pack(anchor="w", padx=16, pady=(0, 10))
 
-        for act, label, _default in ACTION_SPECS:
-            row = ctk.CTkFrame(card, fg_color="#0F172A", corner_radius=8)
+        for act, _fallback, _default in ACTION_SPECS:
+            row = ctk.CTkFrame(card, fg_color=BG_SUBCARD, corner_radius=8)
             row.pack(fill="x", padx=14, pady=3)
-            ctk.CTkLabel(row, text=label, font=(FONT_FAMILY, 12), anchor="w").pack(
-                side="left", padx=12, pady=7, fill="x", expand=True
-            )
+            ctk.CTkLabel(
+                row, text=get_action_label(act), font=(font_name, 12), anchor="w"
+            ).pack(side="left", padx=12, pady=7, fill="x", expand=True)
+
             btn = ctk.CTkButton(
                 row,
                 text="",
-                width=124,
+                width=132,
                 height=28,
                 corner_radius=7,
-                font=(FONT_FAMILY, 12, "bold"),
-                fg_color="#1E293B",
+                font=(font_name, 12, "bold"),
+                fg_color=BG_CARD,
                 hover_color="#334155",
                 command=lambda a=act: self._begin_record_hotkey(a),
             )
@@ -637,11 +814,11 @@ class Live3DConsumerApp(ctk.CTk):
 
             ctk.CTkButton(
                 row,
-                text="清除",
-                width=48,
+                text=tr("btn_clear"),
+                width=56,
                 height=28,
                 corner_radius=7,
-                font=(FONT_FAMILY, 11),
+                font=(font_name, 11),
                 fg_color="#334155",
                 hover_color="#475569",
                 command=lambda a=act: self._clear_hotkey(a),
@@ -649,10 +826,10 @@ class Live3DConsumerApp(ctk.CTk):
 
         ctk.CTkButton(
             card,
-            text="全部恢復預設熱鍵 (開始／離開：Alt+G)",
+            text=tr("btn_reset_hotkeys"),
             fg_color="#334155",
             hover_color="#475569",
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._reset_hotkeys,
         ).pack(anchor="e", padx=14, pady=12)
 
@@ -664,10 +841,10 @@ class Live3DConsumerApp(ctk.CTk):
             if not btn:
                 continue
             if self._recording_action == act:
-                btn.configure(text="請按下組合鍵...", fg_color=ACCENT)
+                btn.configure(text=tr("hk_press_combo"), fg_color=ACCENT)
             else:
                 val = self.hotkeys.get(act, "")
-                btn.configure(text=val if val else "（未設定）", fg_color="#1E293B")
+                btn.configure(text=val if val else f"({tr('not_set')})", fg_color=BG_CARD)
 
     def _begin_record_hotkey(self, action: str) -> None:
         self._recording_action = action
@@ -676,7 +853,7 @@ class Live3DConsumerApp(ctk.CTk):
 
     def _clear_hotkey(self, action: str) -> None:
         if action == "toggle_live":
-            messagebox.showwarning("提醒", "「開始 / 離開 Live 3D」不可清空，請至少保留一組熱鍵。")
+            messagebox.showwarning(tr("dlg_notice"), tr("dlg_hk_keep_toggle"))
             return
         self._recording_action = None
         self.hotkeys[action] = ""
@@ -705,11 +882,11 @@ class Live3DConsumerApp(ctk.CTk):
         if hk is None:
             return "break"
 
-        for other_act, other_label, _ in ACTION_SPECS:
+        for other_act, _, _ in ACTION_SPECS:
             if other_act != act and self.hotkeys.get(other_act, "").lower() == hk.lower():
                 if not messagebox.askyesno(
-                    "熱鍵衝突",
-                    f"熱鍵 `{hk}` 已指派給「{other_label}」。\n要覆蓋並清除原動作的熱鍵嗎？",
+                    tr("dlg_hk_conflict_title"),
+                    tr("dlg_hk_conflict_msg", hk=hk, other=get_action_label(other_act)),
                 ):
                     self._recording_action = None
                     self._refresh_hotkey_buttons()
@@ -725,117 +902,300 @@ class Live3DConsumerApp(ctk.CTk):
         self._refresh_hotkey_buttons()
         return "break"
 
-    # ================= Tab 4: System & NPU Model Setup =================
-    def _build_system_tab(self, parent) -> None:
-        c_sys = self._card(parent, "Windows 系統常駐與啟動")
+    # ================= Tab 4: System, Dual-Vendor NPU Engine & Diagnostics =================
+    def _build_system_tab(self, parent, font_name: str) -> None:
+        # 1. Windows Startup & Tray
+        c_sys = self._card(parent, tr("card_win_startup"), font_name)
         ctk.CTkSwitch(
             c_sys,
-            text="隨 Windows 開機自動啟動 (HKCU Run，免管理員權限)",
+            text=tr("sw_start_with_windows"),
             variable=self.startup_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._on_startup_toggle,
         ).pack(anchor="w", padx=16, pady=4)
         ctk.CTkSwitch(
             c_sys,
-            text="啟動時自動最小化至系統匣 (背景等待熱鍵喚醒)",
+            text=tr("sw_start_minimized"),
             variable=self.start_min_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._persist_settings,
         ).pack(anchor="w", padx=16, pady=4)
         ctk.CTkSwitch(
             c_sys,
-            text="關閉視窗時縮小至系統匣 (由系統匣右鍵可完整結束)",
+            text=tr("sw_close_to_tray"),
             variable=self.close_tray_var,
-            font=(FONT_FAMILY, 12),
+            font=(font_name, 12),
             command=self._persist_settings,
-        ).pack(anchor="w", padx=16, pady=(4, 14))
+        ).pack(anchor="w", padx=16, pady=(4, 12))
 
-        c_npu = self._card(parent, "AMD XDNA 2 NPU 模型與一鍵初始化")
+        # 2. Universal Dual-Vendor Pure-NPU Engine (AMD XDNA & Intel AI Boost)
+        c_npu = self._card(parent, tr("card_npu_engine"), font_name)
+
+        backend_pairs = [
+            ("npu", tr("backend_auto_npu")),
+            ("amd_npu", tr("backend_amd_npu")),
+            ("intel_npu", tr("backend_intel_npu")),
+            ("cpu", tr("backend_cpu")),
+        ]
+        self._backend_disp_to_key = {disp: k for k, disp in backend_pairs}
+        backend_key_to_disp = {k: disp for k, disp in backend_pairs}
 
         b_row = ctk.CTkFrame(c_npu, fg_color="transparent")
-        b_row.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(b_row, text="推論引擎：", font=(FONT_FAMILY, 12)).pack(side="left")
-        ctk.CTkRadioButton(
-            b_row, text="AMD XDNA 2 NPU (純 NPU)", variable=self.backend_var, value="npu", font=(FONT_FAMILY, 12)
-        ).pack(side="left", padx=8)
-        ctk.CTkRadioButton(
-            b_row, text="CPU (測試)", variable=self.backend_var, value="cpu", font=(FONT_FAMILY, 12)
-        ).pack(side="left", padx=8)
-        ctk.CTkSwitch(
+        b_row.pack(fill="x", padx=16, pady=(2, 8))
+        ctk.CTkLabel(
+            b_row, text=tr("lbl_backend"), width=96, anchor="w", font=(font_name, 12)
+        ).pack(side="left")
+        b_seg = ctk.CTkSegmentedButton(
             b_row,
-            text="隔幀深度 (極速)",
-            variable=self.stride_var,
-            font=(FONT_FAMILY, 12),
-            command=self._sync_live_params,
-        ).pack(side="right")
+            values=[disp for _, disp in backend_pairs],
+            font=(font_name, 12, "bold"),
+            command=self._on_backend_seg,
+        )
+        b_seg.set(backend_key_to_disp.get(self.backend_var.get(), backend_pairs[0][1]))
+        b_seg.pack(side="left", fill="x", expand=True)
 
-        # Model Status Rows
-        self.depth_status_lbl = ctk.CTkLabel(c_npu, text="", font=(FONT_FAMILY, 11, "bold"))
-        self.stereo_status_lbl = ctk.CTkLabel(c_npu, text="", font=(FONT_FAMILY, 11, "bold"))
+        # Quality / Resolution Preset Selector
+        qual_pairs = [
+            ("desktop_hd", tr("quality_desktop_hd")),
+            ("zimo_m1", tr("quality_zimo")),
+            ("aura", tr("quality_aura")),
+            ("fast", tr("quality_fast")),
+        ]
+        self._qual_disp_to_key = {disp: k for k, disp in qual_pairs}
+        qual_key_to_disp = {k: disp for k, disp in qual_pairs}
+
+        q_row = ctk.CTkFrame(c_npu, fg_color="transparent")
+        q_row.pack(fill="x", padx=16, pady=4)
+        ctk.CTkLabel(
+            q_row, text=tr("lbl_quality_preset"), width=96, anchor="w", font=(font_name, 12)
+        ).pack(side="left")
+        self._qual_menu = ctk.CTkOptionMenu(
+            q_row,
+            values=[disp for _, disp in qual_pairs],
+            font=(font_name, 12),
+            command=self._on_quality_selected,
+        )
+        self._qual_menu.set(qual_key_to_disp.get(self.quality_var.get(), qual_pairs[1][1]))
+        self._qual_menu.pack(side="left", fill="x", expand=True)
+
+        ctk.CTkSwitch(
+            c_npu,
+            text=tr("sw_depth_stride"),
+            variable=self.stride_var,
+            font=(font_name, 12),
+            command=self._sync_live_params,
+        ).pack(anchor="w", padx=16, pady=(6, 8))
+
+        self.depth_status_lbl = ctk.CTkLabel(c_npu, text="", font=(font_name, 11, "bold"))
+        self.stereo_status_lbl = ctk.CTkLabel(c_npu, text="", font=(font_name, 11, "bold"))
 
         d_row = ctk.CTkFrame(c_npu, fg_color="transparent")
-        d_row.pack(fill="x", padx=16, pady=3)
-        ctk.CTkLabel(d_row, text="深度模型", width=70, anchor="w", font=(FONT_FAMILY, 12)).pack(side="left")
-        ctk.CTkEntry(d_row, textvariable=self.depth_model_var, font=(FONT_FAMILY, 11)).pack(
+        d_row.pack(fill="x", padx=16, pady=2)
+        ctk.CTkLabel(d_row, text=tr("lbl_depth_model"), width=92, anchor="w", font=(font_name, 12)).pack(
+            side="left"
+        )
+        ctk.CTkEntry(d_row, textvariable=self.depth_model_var, font=(font_name, 11)).pack(
             side="left", fill="x", expand=True, padx=6
         )
         self.depth_status_lbl.pack(in_=d_row, side="right")
 
         s_row = ctk.CTkFrame(c_npu, fg_color="transparent")
-        s_row.pack(fill="x", padx=16, pady=3)
-        ctk.CTkLabel(s_row, text="立體合成", width=70, anchor="w", font=(FONT_FAMILY, 12)).pack(side="left")
-        ctk.CTkEntry(s_row, textvariable=self.stereo_model_var, font=(FONT_FAMILY, 11)).pack(
+        s_row.pack(fill="x", padx=16, pady=(2, 12))
+        ctk.CTkLabel(s_row, text=tr("lbl_stereo_model"), width=92, anchor="w", font=(font_name, 12)).pack(
+            side="left"
+        )
+        ctk.CTkEntry(s_row, textvariable=self.stereo_model_var, font=(font_name, 11)).pack(
             side="left", fill="x", expand=True, padx=6
         )
         self.stereo_status_lbl.pack(in_=s_row, side="right")
 
-        # One-click Model Setup buttons
-        wiz_row = ctk.CTkFrame(c_npu, fg_color="transparent")
-        wiz_row.pack(fill="x", padx=16, pady=(10, 6))
-        self.btn_build_zimo = ctk.CTkButton(
-            wiz_row,
-            text="一鍵匯出＋編譯 ZIMO M1 模型",
-            height=36,
-            font=(FONT_FAMILY, 12, "bold"),
-            command=lambda: self._run_model_builder("zimo_m1"),
-        )
-        self.btn_build_zimo.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        # 3. Live Dual-Vendor NPU Hardware Diagnostics & 1-Click Benchmark
+        c_diag = self._card(parent, tr("card_npu_diag"), font_name)
 
-        self.btn_build_aura = ctk.CTkButton(
-            wiz_row,
-            text="一鍵匯出＋編譯 XREAL Aura 模型",
-            height=36,
-            font=(FONT_FAMILY, 12, "bold"),
+        self.diag_box = ctk.CTkTextbox(
+            c_diag,
+            height=138,
+            corner_radius=10,
+            fg_color=BG_SUBCARD,
+            text_color="#E2E8F0",
+            font=(font_name, 12),
+        )
+        self.diag_box.pack(fill="x", padx=16, pady=(2, 8))
+        self._set_diag_textbox(self._last_diag_text or tr("diag_scanning"))
+
+        self.bench_lbl = ctk.CTkLabel(
+            c_diag,
+            text="",
+            font=(font_name, 12, "bold"),
+            text_color=ACCENT,
+            anchor="w",
+            wraplength=620,
+            justify="left",
+        )
+        self.bench_lbl.pack(fill="x", padx=16, pady=(0, 6))
+
+        act_row = ctk.CTkFrame(c_diag, fg_color="transparent")
+        act_row.pack(fill="x", padx=16, pady=(2, 12))
+
+        self.btn_warmup = ctk.CTkButton(
+            act_row,
+            text=tr("btn_warmup_benchmark"),
+            height=34,
+            font=(font_name, 12, "bold"),
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=self._run_npu_benchmark_async,
+        )
+        self.btn_warmup.pack(side="left", padx=(0, 6))
+
+        self.btn_enable_npu = ctk.CTkButton(
+            act_row,
+            text=tr("btn_enable_winml"),
+            height=34,
+            font=(font_name, 12),
             fg_color="#334155",
             hover_color="#475569",
-            command=lambda: self._run_model_builder("balanced"),
+            command=self._enable_windows_npu_async,
         )
-        self.btn_build_aura.pack(side="left", fill="x", expand=True, padx=(6, 0))
-
-        self.build_log = ctk.CTkLabel(
-            c_npu,
-            text=f"資料目錄：{get_app_data_dir()}",
-            font=(FONT_FAMILY, 11),
-            text_color=TEXT_MUTED,
-            anchor="w",
-        )
-        self.build_log.pack(fill="x", padx=16, pady=(4, 6))
+        self.btn_enable_npu.pack(side="left", padx=4)
 
         ctk.CTkButton(
-            c_npu,
-            text="開啟資料與 NPU 報告資料夾",
-            height=30,
+            act_row,
+            text=tr("btn_refresh_diag"),
+            height=34,
+            font=(font_name, 11),
             fg_color="#334155",
             hover_color="#475569",
-            font=(FONT_FAMILY, 11),
+            command=self._refresh_npu_diagnostics_async,
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            act_row,
+            text=tr("btn_open_data_dir"),
+            height=34,
+            font=(font_name, 11),
+            fg_color="#334155",
+            hover_color="#475569",
             command=self._open_data_folder,
-        ).pack(anchor="e", padx=16, pady=(0, 12))
+        ).pack(side="right")
 
         self._refresh_model_status()
 
+    def _on_backend_seg(self, disp_val: str) -> None:
+        self.backend_var.set(self._backend_disp_to_key.get(disp_val, "npu"))
+        self._persist_settings()
+
+    def _set_quality_preset(self, q_key: str) -> None:
+        d_rel, s_rel = QUALITY_MODEL_MAP.get(q_key, QUALITY_MODEL_MAP["zimo_m1"])
+        self.quality_var.set(q_key)
+        self.depth_model_var.set(d_rel)
+        self.stereo_model_var.set(s_rel)
+        self._refresh_model_status()
+
+    def _on_quality_selected(self, disp_val: str) -> None:
+        q_key = self._qual_disp_to_key.get(disp_val, "zimo_m1")
+        self._set_quality_preset(q_key)
+        self._persist_settings()
+
+    def _set_diag_textbox(self, text: str) -> None:
+        self._last_diag_text = text
+        if hasattr(self, "diag_box") and self.diag_box.winfo_exists():
+            self.diag_box.configure(state="normal")
+            self.diag_box.delete("1.0", "end")
+            self.diag_box.insert("1.0", text)
+            self.diag_box.configure(state="disabled")
+
+    def _refresh_npu_diagnostics_async(self) -> None:
+        self._set_diag_textbox(tr("diag_scanning"))
+
+        def _worker():
+            try:
+                from live3d.npu_provider import collect_npu_diagnostics
+
+                d = collect_npu_diagnostics()
+                amd_state = "✅ Ready" if d.vitisai_ready else ("Detected" if d.amd_hw_detected else "—")
+                intel_state = "✅ Ready" if d.intel_npu_ready else ("Detected" if d.intel_hw_detected else "—")
+                report = (
+                    f"{d.notes}\n\n"
+                    f"• AMD Ryzen AI NPU : {d.amd_npu_name} (Driver: {d.amd_driver_version}) [{amd_state} | {d.vitisai_source}]\n"
+                    f"• Intel AI Boost NPU: {d.intel_npu_name} (Driver: {d.intel_driver_version}) [{intel_state} | {d.intel_npu_source}]\n"
+                    f"• ONNX Runtime {d.ort_version} | OpenVINO: {d.openvino_version} | Providers: {', '.join(d.available_providers)}"
+                )
+            except Exception as exc:
+                report = f"Diagnostics error: {exc}"
+            self.after(0, lambda r=report: self._set_diag_textbox(r))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_npu_benchmark_async(self) -> None:
+        depth_p = get_data_path(self.depth_model_var.get())
+        stereo_p = get_data_path(self.stereo_model_var.get())
+        if not depth_p.exists() or not stereo_p.exists():
+            messagebox.showwarning(tr("dlg_notice"), f"{tr('model_missing')}: {depth_p.name} / {stereo_p.name}")
+            return
+
+        self.btn_warmup.configure(state="disabled")
+        self.bench_lbl.configure(text=tr("bench_running"), text_color=ACCENT)
+        backend = self.backend_var.get()
+
+        def _worker():
+            try:
+                from live3d.npu_provider import benchmark_and_warmup_npu
+
+                prov, d_ms, s_ms, fps = benchmark_and_warmup_npu(
+                    depth_model=depth_p,
+                    stereo_model=stereo_p,
+                    backend=backend,
+                )
+                msg = tr(
+                    "bench_result",
+                    provider=prov,
+                    d_ms=d_ms,
+                    s_ms=s_ms,
+                    tot_ms=d_ms + s_ms,
+                    fps=fps,
+                )
+                color = SUCCESS
+            except Exception as exc:
+                msg = f"❌ {exc}"
+                color = DANGER
+
+            def _done():
+                if hasattr(self, "bench_lbl") and self.bench_lbl.winfo_exists():
+                    self.bench_lbl.configure(text=msg, text_color=color)
+                if hasattr(self, "btn_warmup") and self.btn_warmup.winfo_exists():
+                    self.btn_warmup.configure(state="normal")
+                self._refresh_model_status()
+
+            self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _enable_windows_npu_async(self) -> None:
+        self.btn_enable_npu.configure(state="disabled")
+        self.bench_lbl.configure(text=tr("diag_scanning"), text_color=ACCENT)
+
+        def _worker():
+            from live3d.npu_provider import install_windows_npu_runtime_interactive
+
+            ok, msg = install_windows_npu_runtime_interactive()
+
+            def _done():
+                if hasattr(self, "btn_enable_npu") and self.btn_enable_npu.winfo_exists():
+                    self.btn_enable_npu.configure(state="normal")
+                if hasattr(self, "bench_lbl") and self.bench_lbl.winfo_exists():
+                    self.bench_lbl.configure(text=msg, text_color=SUCCESS if ok else WARNING)
+                self._refresh_npu_diagnostics_async()
+
+            self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _refresh_model_status(self) -> None:
-        t1, c1 = _model_status_text(self.depth_model_var.get())
-        t2, c2 = _model_status_text(self.stereo_model_var.get())
+        if not hasattr(self, "depth_status_lbl") or not self.depth_status_lbl.winfo_exists():
+            return
+        t1, c1 = _model_status_badge(self.depth_model_var.get())
+        t2, c2 = _model_status_badge(self.stereo_model_var.get())
         self.depth_status_lbl.configure(text=t1, text_color=c1)
         self.stereo_status_lbl.configure(text=t2, text_color=c2)
 
@@ -845,72 +1205,38 @@ class Live3DConsumerApp(ctk.CTk):
         if sys.platform == "win32":
             os.startfile(str(folder))  # type: ignore[attr-defined]
 
-    def _run_model_builder(self, preset: str) -> None:
-        self.btn_build_zimo.configure(state="disabled")
-        self.btn_build_aura.configure(state="disabled")
-        self.build_log.configure(text=f"正在匯出並編譯 {preset} 模型到 AMD XDNA 2 NPU（首次約 1–3 分鐘）...", text_color=ACCENT)
-
-        def _worker():
-            try:
-                from export_model import PRESETS, export_depth_onnx, export_stereo_onnx, precompile_npu
-
-                p = PRESETS[preset]
-                models_dir = get_app_data_dir() / "models"
-                cache_dir = get_app_data_dir() / "npu_cache"
-                depth_path = models_dir / f"da2_small_{p['depth_h']}x{p['depth_w']}.onnx"
-                stereo_path = models_dir / f"mpi_stereo_{p['synth_w']}x{p['synth_h']}_p{p['planes']}.onnx"
-
-                if not depth_path.exists():
-                    export_depth_onnx("depth-anything/Depth-Anything-V2-Small-hf", p["depth_h"], p["depth_w"], depth_path)
-                if not stereo_path.exists():
-                    export_stereo_onnx(
-                        p["synth_h"], p["synth_w"], p["depth_h"], p["depth_w"], p["planes"], p["max_shift"], stereo_path
-                    )
-
-                if self.backend_var.get() == "npu":
-                    precompile_npu(depth_path, get_resource_path("vai_ep_config.json"), cache_dir, f"{depth_path.stem}_bf16")
-                    precompile_npu(stereo_path, get_resource_path("vai_ep_config_cnn.json"), cache_dir, f"{stereo_path.stem}_bf16")
-
-                def _done():
-                    self.depth_model_var.set(str(depth_path))
-                    self.stereo_model_var.set(str(stereo_path))
-                    self._refresh_model_status()
-                    self._persist_settings()
-                    self.build_log.configure(text=f"✅ {preset} 模型已就緒！按下 {self.hotkeys['toggle_live']} 即可開始。", text_color=SUCCESS)
-
-                self.after(0, _done)
-            except Exception as exc:
-                self.after(0, lambda e=exc: self.build_log.configure(text=f"❌ 建置失敗：{e}", text_color=DANGER))
-            finally:
-                self.after(
-                    0,
-                    lambda: (
-                        self.btn_build_zimo.configure(state="normal"),
-                        self.btn_build_aura.configure(state="normal"),
-                    ),
-                )
-
-        threading.Thread(target=_worker, daemon=True).start()
-
     # ================= Runtime & System Control =================
     def _on_startup_toggle(self) -> None:
         ok = set_startup_enabled(self.startup_var.get())
         if not ok and self.startup_var.get():
             self.startup_var.set(False)
-            messagebox.showwarning("設定失敗", "無法寫入 Windows 開機啟動登錄檔。")
+            messagebox.showwarning(tr("dlg_notice"), tr("dlg_startup_fail"))
         self._persist_settings()
 
     def _persist_settings(self) -> None:
         self._sync_live_params()
+        cap_idx = (
+            self.mon_labels.index(self.cap_mon_var.get()) + 1
+            if self.cap_mon_var.get() in self.mon_labels
+            else 1
+        )
+        out_idx = (
+            self.mon_labels.index(self.out_mon_var.get()) + 1
+            if self.out_mon_var.get() in self.mon_labels
+            else len(self.monitors)
+        )
         save_settings(
             {
+                "language": self.lang_code_var.get(),
+                "scene_profile": self.live_params.scene_profile,
                 "capture_mode": self.cap_mode_var.get(),
                 "window_name": self.window_var.get().strip(),
-                "capture_monitor": self.mon_labels.index(self.cap_mon_var.get()) + 1,
+                "capture_monitor": cap_idx,
                 "capture_cursor": self.cap_cursor_var.get(),
-                "output_monitor": self.mon_labels.index(self.out_mon_var.get()) + 1,
+                "output_monitor": out_idx,
                 "output_mode": self.out_mode_var.get(),
                 "stereo_cursor": self.stereo_cursor_var.get(),
+                "cursor_cloak": self.cursor_cloak_var.get(),
                 "click_through": self.click_through_var.get(),
                 "windowed_preview": self.windowed_var.get(),
                 "auto_depth": self.auto_depth_var.get(),
@@ -918,9 +1244,10 @@ class Live3DConsumerApp(ctk.CTk):
                 "auto_convergence": self.auto_conv_var.get(),
                 "pop_out_bias": round(self.pop_out_var.get(), 2),
                 "max_pop_out": round(self.max_pop_var.get(), 2),
+                "ui_text_protection": self.ui_text_guard_var.get(),
                 "window_violation_guard": self.edge_guard_var.get(),
                 "subtitle_guard": self.sub_guard_var.get(),
-                "show_osd": self.osd_var.get(),
+                "osd_mode": self.osd_mode_var.get(),
                 "depth_model": self.depth_model_var.get(),
                 "stereo_model": self.stereo_model_var.get(),
                 "backend": self.backend_var.get(),
@@ -939,13 +1266,17 @@ class Live3DConsumerApp(ctk.CTk):
         self._toggle_listener.start()
 
     def _refresh_cta_labels(self) -> None:
-        hk = self.hotkeys.get("toggle_live") or "未設定"
+        hk = self.hotkeys.get("toggle_live") or tr("not_set")
         if self._is_live:
-            self.cta_btn.configure(text=f"停止 Live 3D ({hk})", fg_color=DANGER, hover_color=DANGER_HOVER)
-            self.status_badge.configure(text="● 3D 執行中 (純 NPU)", text_color=SUCCESS)
+            self.cta_btn.configure(
+                text=tr("btn_stop_live", hk=hk), fg_color=DANGER, hover_color=DANGER_HOVER
+            )
+            self.status_badge.configure(text=tr("status_running"), text_color=SUCCESS)
         else:
-            self.cta_btn.configure(text=f"啟動 Live 3D ({hk})", fg_color=ACCENT, hover_color=ACCENT_HOVER)
-            self.status_badge.configure(text="● 待命中 (0% GPU)", text_color=TEXT_MUTED)
+            self.cta_btn.configure(
+                text=tr("btn_start_live", hk=hk), fg_color=ACCENT, hover_color=ACCENT_HOVER
+            )
+            self.status_badge.configure(text=tr("status_standby"), text_color=TEXT_MUTED)
         if hasattr(self, "tray"):
             self.tray.set_toggle_hotkey(hk)
 
@@ -962,12 +1293,11 @@ class Live3DConsumerApp(ctk.CTk):
                 return
 
         self._persist_settings()
-        mode_sel = self.cap_mode_var.get()
-        cap_mode = "dxgi" if mode_sel == "dxgi" else "wgc"
-        win_name = self.window_var.get().strip() if mode_sel == "wgc_window" else None
-        if mode_sel == "wgc_window" and not win_name:
+        cap_mode = self.cap_mode_var.get()
+        win_name = self.window_var.get().strip() if cap_mode == "wgc_window" else None
+        if cap_mode == "wgc_window" and not win_name:
             self.show_window()
-            messagebox.showwarning("缺少目標視窗", "請先在「顯示與擷取」選擇一個目標視窗，或切換成擷取整個螢幕。")
+            messagebox.showwarning(tr("dlg_notice"), tr("dlg_missing_window"))
             return
 
         depth_p = get_data_path(self.depth_model_var.get())
@@ -975,18 +1305,29 @@ class Live3DConsumerApp(ctk.CTk):
         if not depth_p.exists() or not stereo_p.exists():
             self.show_window()
             self._show_tab("system")
-            messagebox.showinfo(
-                "尚未建立 NPU 模型",
-                "首次使用請先在「系統與 NPU 模型」頁面點擊「一鍵匯出＋編譯模型」，完成後即可立即啟動 Live 3D！",
+            messagebox.showwarning(
+                tr("dlg_notice"),
+                f"{tr('model_missing')}: {depth_p.name} / {stereo_p.name}",
             )
             return
+
+        cap_idx = (
+            self.mon_labels.index(self.cap_mon_var.get()) + 1
+            if self.cap_mon_var.get() in self.mon_labels
+            else 1
+        )
+        out_idx = (
+            self.mon_labels.index(self.out_mon_var.get()) + 1
+            if self.out_mon_var.get() in self.mon_labels
+            else len(self.monitors)
+        )
 
         cfg = RunConfig(
             capture_mode=cap_mode,
             window_name=win_name,
-            capture_monitor=self.mon_labels.index(self.cap_mon_var.get()) + 1,
+            capture_monitor=cap_idx,
             capture_cursor=self.cap_cursor_var.get(),
-            output_monitor=self.mon_labels.index(self.out_mon_var.get()) + 1,
+            output_monitor=out_idx,
             windowed_preview=self.windowed_var.get(),
             click_through=self.click_through_var.get(),
             backend=self.backend_var.get(),
@@ -994,6 +1335,7 @@ class Live3DConsumerApp(ctk.CTk):
             stereo_model=stereo_p,
             params=self.live_params,
             hotkeys=dict(self.hotkeys),
+            on_params_mutated=lambda: self.after(0, self._pull_from_live_params),
         )
 
         ev = threading.Event()
@@ -1009,13 +1351,14 @@ class Live3DConsumerApp(ctk.CTk):
             try:
                 run_live_session(cfg, stop_event=ev, register_toggle_hotkey=False)
             except Exception as exc:
-                self.after(0, lambda e=exc: (self.show_window(), messagebox.showerror("執行錯誤", str(e))))
+                self.after(0, lambda e=exc: (self.show_window(), messagebox.showerror(tr("dlg_error"), str(e))))
             finally:
                 with self._session_lock:
                     self._is_live = False
                     self._stop_event = None
                 self.tray.set_active(False)
                 self.after(0, self._refresh_cta_labels)
+                self.after(0, self._refresh_model_status)
                 if not self.close_tray_var.get():
                     self.after(0, self.show_window)
 
@@ -1046,6 +1389,6 @@ class Live3DConsumerApp(ctk.CTk):
             self.quit_app()
 
 
-def launch_modern_gui(start_minimized: bool = False) -> None:
-    app = Live3DConsumerApp(start_minimized=start_minimized)
+def launch_modern_gui(start_minimized: bool = False, instance_guard=None) -> None:
+    app = Live3DConsumerApp(start_minimized=start_minimized, instance_guard=instance_guard)
     app.mainloop()

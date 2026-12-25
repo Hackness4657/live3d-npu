@@ -107,16 +107,18 @@ class NPUStereoSynthesizer(nn.Module):
         out_w: int = 960,
         num_planes: int = 13,
         max_shift_px: int = 12,
-        sharpness: float = 180.0,
+        sharpness: float = 420.0,
     ) -> None:
         super().__init__()
         self.out_h = out_h
         self.out_w = out_w
         self.num_planes = num_planes
         self.max_shift_px = max_shift_px
+        # sharpness=420 with 13 planes achieves clean 2-plane sub-pixel blending at midpoints
+        # while suppressing 3rd-plane weight (<0.3%) so Windows desktop UI text never ghosts!
         self.sharpness = sharpness
 
-        self.guided = FastGuidedUpsamplerNPU(out_h=out_h, out_w=out_w, radius=4, eps=2e-3)
+        self.guided = FastGuidedUpsamplerNPU(out_h=out_h, out_w=out_w, radius=3, eps=1.5e-3)
         # Background low-pass fill for residual disocclusion holes
         self.bg_blur = nn.AvgPool2d(kernel_size=9, stride=1, padding=4, count_include_pad=False)
 

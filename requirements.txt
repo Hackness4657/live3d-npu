@@ -1,6 +1,7 @@
-# Install inside your AMD Ryzen AI Software 1.9.0 Conda environment on Windows 11.
-# IMPORTANT: Do NOT install plain PyPI `onnxruntime` here, or it will overwrite
-# AMD's VitisAIExecutionProvider-enabled onnxruntime!
+# Core UI, WGC/DXGI Screen Capture, and Tray dependencies (Windows 11)
+# Note for AMD Ryzen AI 1.9 Conda users: do NOT install plain PyPI `onnxruntime`
+# over AMD's VitisAIExecutionProvider wheel.
+# Note for Intel Core Ultra NPU users: `pip install openvino` enables native Intel AI Boost NPU!
 
 customtkinter>=5.2.2
 windows-capture>=2.0.0
@@ -10,8 +11,5 @@ numpy>=1.26.0
 pystray>=0.19.5
 pillow>=10.0.0
 
-# Optional: needed for exporting models from Hugging Face or building the consumer .exe:
-# torch
-# transformers
-# onnx
-# pyinstaller>=6.10.0
+# Optional Intel Core Ultra NPU runtime (bundled automatically in Live3D-NPU-Setup.exe):
+# openvino>=2024.4.0

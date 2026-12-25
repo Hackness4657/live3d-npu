@@ -1,15 +1,7 @@
 """Customizable Hotkey Registry, Parser, and Tkinter Key-Recorder Helpers.
 
-Every action in Live 3D Aura can be customized by the user in the GUI (press any
+Every action in Live 3D NPU can be customized by the user in the GUI (press any
 key combination to bind) or in `settings.json`.
-
-Design notes:
-  - Default bindings use `Alt + <Key>` so they work GLOBALLY even inside fullscreen
-    games / browsers without colliding with WASD movement, arrow keys, or typing.
-  - `toggle_live` (default `Alt+G`) stays registered globally while the app is running
-    (including in the system tray).
-  - All other tuning hotkeys are registered globally ONLY while Live 3D is active and
-    unregistered automatically when Live 3D exits.
 """
 from __future__ import annotations
 
@@ -22,9 +14,10 @@ MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 
-# Ordered list of (action_id, Traditional Chinese display label, default hotkey)
+# Ordered list of (action_id, fallback Traditional Chinese display label, default hotkey)
 ACTION_SPECS: List[Tuple[str, str, str]] = [
-    ("toggle_live", "開始 / 離開 Live 3D (全域)", "Alt+G"),
+    ("toggle_live", "開始 / 離開 Live 3D (全域常駐)", "Alt+G"),
+    ("cycle_profile", "切換 3D 場景模式 (桌面/劇院/遊戲)", "Alt+P"),
     ("depth_up", "增加 Depth 深度", "Alt+Up"),
     ("depth_down", "減少 Depth 深度", "Alt+Down"),
     ("toggle_auto_depth", "切換自動深度 (Auto-Depth)", "Alt+Z"),
@@ -33,14 +26,26 @@ ACTION_SPECS: List[Tuple[str, str, str]] = [
     ("max_pop_up", "提高最大出屏上限", "Alt+]"),
     ("max_pop_down", "降低最大出屏上限", "Alt+["),
     ("toggle_auto_conv", "切換自動匯聚 (Auto-Conv)", "Alt+A"),
+    ("toggle_ui_text_guard", "切換桌面 UI 文字防扭曲保護", "Alt+T"),
     ("toggle_edge_guard", "切換左右邊框衝突保護", "Alt+W"),
     ("toggle_subtitle_guard", "切換字幕／HUD 平面鎖定", "Alt+S"),
+    ("toggle_cursor_cloak", "切換單螢幕原生 2D 游標隱藏", "Alt+C"),
     ("toggle_debug_depth", "切換深度圖除錯預覽", "Alt+D"),
-    ("toggle_osd", "顯示／隱藏狀態列 (HUD)", "Alt+H"),
+    ("toggle_osd", "切換狀態列模式 (自動隱藏/常駐/關閉)", "Alt+H"),
     ("reset_params", "重設所有 3D 參數", "Alt+R"),
 ]
 
 DEFAULT_HOTKEYS: Dict[str, str] = {action: key for action, _, key in ACTION_SPECS}
+_FALLBACK_LABELS: Dict[str, str] = {action: label for action, label, _ in ACTION_SPECS}
+
+
+def get_action_label(action_id: str) -> str:
+    """Return localized display label for a hotkey action."""
+    from live3d.i18n import tr
+
+    key = f"act_{action_id}"
+    translated = tr(key)
+    return _FALLBACK_LABELS.get(action_id, action_id) if translated == key else translated
 
 # Canonical key name -> Win32 Virtual-Key code
 KEY_TO_VK: Dict[str, int] = {
@@ -88,7 +93,6 @@ KEY_TO_VK: Dict[str, int] = {
     "Num/": 0x6F,
 }
 
-# Case-insensitive lookup helper
 _KEY_ALIAS: Dict[str, str] = {k.lower(): k for k in KEY_TO_VK}
 _KEY_ALIAS.update(
     {
@@ -135,7 +139,6 @@ _MOD_MAP: Dict[str, Tuple[str, int]] = {
 
 _MOD_ORDER = {"Ctrl": 0, "Alt": 1, "Shift": 2, "Win": 3}
 
-# Bare modifier keysyms in Tkinter to ignore while waiting for the main key
 _TK_MODIFIER_KEYSYMS = {
     "Control_L",
     "Control_R",
@@ -163,15 +166,11 @@ def merge_hotkeys(saved: Optional[Dict[str, str]] = None) -> Dict[str, str]:
 
 
 def parse_hotkey(hotkey_str: str) -> Optional[Tuple[int, int, str]]:
-    """Parse a hotkey string (e.g. 'Ctrl+Alt+Up') into `(win32_modifiers, vk_code, canonical_str)`.
-
-    Returns None if the string is empty or invalid.
-    """
+    """Parse a hotkey string (e.g. 'Ctrl+Alt+Up') into `(win32_modifiers, vk_code, canonical_str)`."""
     raw = (hotkey_str or "").strip()
     if not raw:
         return None
 
-    # Handle literal '+' key like 'Alt+Num+' cleanly
     tokens: List[str] = []
     if raw.endswith("++"):
         tokens = [t for t in raw[:-1].split("+") if t]
@@ -218,7 +217,6 @@ def tk_event_to_hotkey(event) -> Optional[str]:
 
     state = int(getattr(event, "state", 0))
     mods: List[str] = []
-    # Tkinter modifier bitmasks on Windows: Shift=0x0001, Ctrl=0x0004, Alt=0x20000 (or 0x0008 on X11)
     if state & 0x0004:
         mods.append("Ctrl")
     if (state & 0x20000) or (state & 0x0008):

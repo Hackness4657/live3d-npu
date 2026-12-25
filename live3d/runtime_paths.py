@@ -61,25 +61,35 @@ def get_resource_path(relative: str) -> Path:
 
 
 def get_data_path(relative: str) -> Path:
-    """Resolve a writable user-data path (falls back to bundled copy for read-only defaults)."""
+    """Resolve a writable user-data path (falls back to exe folder or bundled _internal copy)."""
     p = get_app_data_dir() / relative
     if p.exists():
         return p
+    if is_frozen():
+        beside_exe = Path(sys.executable).resolve().parent / relative
+        if beside_exe.exists():
+            return beside_exe
     bundled = get_bundle_dir() / relative
     if bundled.exists():
         return bundled
     return p
 
 
-def register_ryzen_ai_dll_dirs() -> None:
-    """Ensure Windows DLL loader can locate AMD Ryzen AI VitisAI EP binaries at runtime."""
+def register_npu_dll_dirs() -> None:
+    """Ensure Windows DLL loader can locate AMD Ryzen AI VitisAI & Intel OpenVINO NPU binaries."""
     if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
         return
 
     candidates = []
     if is_frozen():
         bundle = get_bundle_dir()
-        candidates.extend([bundle, bundle / "ryzen_ai_dlls"])
+        candidates.extend(
+            [
+                bundle,
+                bundle / "ryzen_ai_dlls",
+                bundle / "openvino" / "libs",
+            ]
+        )
 
     rai_root = os.environ.get("RYZEN_AI_INSTALLATION_PATH")
     if rai_root:
@@ -98,3 +108,7 @@ def register_ryzen_ai_dll_dirs() -> None:
                 os.add_dll_directory(str(c))
             except OSError:
                 pass
+
+
+# Backward-compatible alias
+register_ryzen_ai_dll_dirs = register_npu_dll_dirs

@@ -1,12 +1,20 @@
 @echo off
 chcp 65001 >nul
 echo =====================================================================
-echo   Live 3D NPU — Consumer Windows .exe & Installer Builder
+echo   Live 3D NPU v2.0 — Consumer Single-EXE Installer Builder
+echo   (Supports AMD Ryzen AI XDNA NPU ^& Intel Core Ultra AI Boost NPU)
 echo =====================================================================
 echo.
-echo [建議] 請在 AMD Ryzen AI Software 1.9.0 的 Conda 終端機內執行本腳本，
-echo        以自動將 AMD XDNA 2 NPU (VitisAI EP / vaiml.dll) 完整封裝進 .exe！
-echo.
+
+if not exist "models\da2_small_224x392.onnx" (
+    echo [0/4] 偵測到尚未匯出內建 ONNX 模型，正在自動匯出全部 5 組靜態 ONNX 模型...
+    python export_model.py --bundle-installer-models
+    if errorlevel 1 (
+        echo [提示] 若尚未安裝 torch/transformers，請先執行：pip install torch transformers onnx
+        pause
+        exit /b 1
+    )
+)
 
 echo [1/4] 產生品牌多解析度 Windows 圖示 (assets\app.ico)...
 python assets\generate_icon.py
@@ -33,11 +41,11 @@ if errorlevel 1 (
 echo.
 echo [完成] 可執行檔已產出：dist\Live3D-NPU\Live3D-NPU.exe
 
-echo [4/4] 檢查 Inno Setup 以建立消費者安裝檔 (Live3D-NPU-Setup.exe)...
+echo [4/4] 呼叫 Inno Setup 6 封裝單一消費者安裝檔 (Live3D-NPU-Setup.exe)...
 set ISCC="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 if exist %ISCC% (
     %ISCC% installer\Live3D-NPU.iss
-    echo [完成] Windows 安裝檔已產出：dist\installer\Live3D-NPU-Setup.exe
+    echo [完成] 單一消費者安裝檔已產出：dist\installer\Live3D-NPU-Setup.exe
 ) else (
     echo [提示] 未偵測到 Inno Setup 6，略過製作 Setup.exe。
     echo        您已可直接執行 dist\Live3D-NPU\Live3D-NPU.exe！

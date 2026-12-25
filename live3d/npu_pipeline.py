@@ -1,18 +1,14 @@
-"""100% Pure-NPU Live 2D-to-3D Pipeline for AMD Ryzen AI XDNA 2 (Zero GPU Compute).
+"""100% Pure-NPU Live 2D-to-3D Spatial Windows Pipeline for AMD Ryzen AI XDNA 2.
 
-Both stages run strictly on AMD XDNA 2 NPU via ONNX Runtime VitisAIExecutionProvider:
-  Stage 1: Monocular Depth Estimation (`da2_small_*.onnx`, BF16)
-  Stage 2: Edge-Aware Fast Guided Upsampling + Multi-Plane Stereo Synthesis
-           (`mpi_stereo_*.onnx`, BF16 -> outputs Full-SBS Left|Right directly)
-
-Between Stage 1 and Stage 2, lightweight temporal & stereography stabilization runs on
-the tiny low-res disparity map (224x364):
-  - Scene-cut detection (SAD) to reset temporal history instantly on camera cuts
-  - Robust 2%..98% percentile scaling with smoothed bounds (eliminates depth pumping)
-  - Disparity EMA smoothing (eliminates frame-to-frame flicker)
-  - Auto-Convergence (tracks central subject depth smoothly + prevents window violations)
-  - Adjustable Pop-out Distance (`pop_out_bias`) & Max Pop-out Safety Cap (`max_pop_out`)
-  - Subtitle / Bottom-HUD depth flattening
+Key Spatial Windows 3D Architecture Upgrades:
+  1. Universal AMD XDNA 2 NPU Execution (`VitisAIExecutionProvider` via Ryzen AI 1.9 OR
+     Windows ML 2.0 Dynamic Catalog + `ort.ModelCompiler` EP Context caching).
+  2. Full Horizontal Resolution Preservation for Half-SBS (ZIMO M1 4K) & Full-SBS (XREAL Aura).
+  3. Aspect-Ratio Safe Framing (any Windows app window shape renders without distortion).
+  4. Desktop UI & Text Flatness Stabilizer (`ui_text_protection`) so browsers, Explorer,
+     and coding/office windows float as crisp flat 3D glass panels without wavy letters.
+  5. 3 Instant Scene Profiles: `desktop` (Windows 3D 桌面), `cinema` (劇院), `gaming` (遊戲).
+  6. Decoupled 120Hz Depth-Snapped 3D Spatial Cursor & Auto-Hiding Toast HUD!
 """
 from __future__ import annotations
 
@@ -21,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -30,40 +26,100 @@ import numpy as np
 _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
+SCENE_PROFILES: Dict[str, dict] = {
+    "desktop": {
+        "label": "🖥️ Windows 3D 桌面",
+        "strength": 0.65,
+        "pop_out_bias": 0.08,
+        "max_pop_out": 0.36,
+        "ema_alpha": 0.30,
+        "ui_text_protection": True,
+        "subtitle_guard": True,
+    },
+    "cinema": {
+        "label": "🎬 劇院／動畫",
+        "strength": 0.92,
+        "pop_out_bias": 0.15,
+        "max_pop_out": 0.48,
+        "ema_alpha": 0.28,
+        "ui_text_protection": False,
+        "subtitle_guard": True,
+    },
+    "gaming": {
+        "label": "🎮 遊戲低延遲",
+        "strength": 1.05,
+        "pop_out_bias": 0.18,
+        "max_pop_out": 0.50,
+        "ema_alpha": 0.55,
+        "ui_text_protection": False,
+        "subtitle_guard": True,
+    },
+}
+
+PROFILE_ORDER = ["desktop", "cinema", "gaming"]
+
+
+def get_profile_label(profile_name: str) -> str:
+    """Return localized display label for a 3D scene profile."""
+    from live3d.i18n import tr
+
+    key = f"profile_{profile_name}"
+    val = tr(key)
+    if val != key:
+        return val
+    return SCENE_PROFILES.get(profile_name, {}).get("label", profile_name)
+
 
 @dataclass
 class Live3DParams:
     """Thread-safe runtime tuning parameters (adjustable live via GUI / hotkeys)."""
 
+    scene_profile: str = "desktop"      # "desktop" | "cinema" | "gaming"
+
     # Depth controls (Adjustable + Auto-Depth)
     auto_depth: bool = True             # dynamically modulate 3D depth by scene complexity & motion
-    strength: float = 0.90              # user depth scale (0.0 flat 2D .. 1.5 strong 3D)
+    strength: float = 0.75              # user depth scale (0.0 flat 2D .. 1.5 strong 3D)
     auto_depth_speed: float = 0.08      # smooth depth gain adaptation rate per frame
 
     # Pop-out & Convergence controls (Adjustable + Auto-Convergence)
     auto_convergence: bool = True       # dynamically track scene convergence plane
     convergence: float = 0.50           # manual convergence when auto_convergence=False (0..1)
-    pop_out_bias: float = 0.14          # pop-out distance offset (-0.35 recessed .. +0.35 closer pop-out)
-    max_pop_out: float = 0.50           # safety cap on foreground pop-out above screen plane (0.10..0.50)
+    pop_out_bias: float = 0.12          # pop-out distance offset (-0.35 recessed .. +0.35 closer pop-out)
+    max_pop_out: float = 0.45           # safety cap on foreground pop-out above screen plane (0.10..0.50)
     window_violation_guard: bool = True # avoid foreground edges sticking out past left/right bezel
     auto_conv_speed: float = 0.06       # smooth eye-comfort vergence tracking rate per frame
 
-    # Temporal & visual comfort
-    ema_alpha: float = 0.35             # disparity temporal smoothing factor (lower = smoother)
+    # Spatial Windows Desktop & Visual Comfort
+    ui_text_protection: bool = True     # stabilize disparity inside dense UI/text panels so text stays crisp
+    ema_alpha: float = 0.32             # disparity temporal smoothing factor (lower = smoother)
     scene_cut_thresh: float = 0.12      # SAD threshold for hard scene cuts
-    subtitle_guard: bool = True         # flatten bottom 14% band to protect subtitles/HUD
+    subtitle_guard: bool = True         # flatten bottom 14% band to protect taskbar/subtitles/HUD
 
-    # Display / performance
+    # Display / HUD / Cursor
     debug_depth: bool = False           # preview disparity map instead of 3D SBS
-    show_osd: bool = True               # show compact live status HUD
-    stereo_cursor: bool = True          # draw dual-eye cursor on Left+Right halves (fixes ZIMO M1 double cursor)
+    osd_mode: str = "toast"             # "toast" (auto-hide after 2.8s) | "always" | "off"
+    stereo_cursor: bool = True          # 120Hz depth-snapped 3D spatial cursor on Left+Right views
+    cursor_cloak: bool = False          # hide OS 2D hardware cursor during single-monitor click-through
     exit_hotkey_label: str = "Alt+G"    # displayed in OSD
     output_mode: str = "half_sbs"       # "half_sbs" (ZIMO M1) | "full_sbs" (XREAL Aura) | "anaglyph"
     depth_stride: int = 1               # 1 = depth every frame; 2 = depth @ 30fps, synth @ 60fps
 
+    def apply_profile(self, profile_name: str) -> str:
+        p = SCENE_PROFILES.get(profile_name)
+        if not p:
+            return get_profile_label(self.scene_profile)
+        self.scene_profile = profile_name
+        self.strength = p["strength"]
+        self.pop_out_bias = p["pop_out_bias"]
+        self.max_pop_out = p["max_pop_out"]
+        self.ema_alpha = p["ema_alpha"]
+        self.ui_text_protection = p["ui_text_protection"]
+        self.subtitle_guard = p["subtitle_guard"]
+        return get_profile_label(profile_name)
+
 
 class TemporalDisparityFilter:
-    """Temporal stabilizer + Auto-Depth + Auto-Convergence + Pop-out Distance controller."""
+    """Temporal stabilizer + Auto-Depth + Auto-Convergence + UI Text Flatness Guard."""
 
     def __init__(self) -> None:
         self._prev_small: Optional[np.ndarray] = None
@@ -71,32 +127,45 @@ class TemporalDisparityFilter:
         self._ema_lo: float = 0.0
         self._ema_hi: float = 1.0
         self.active_convergence: float = 0.50
-        self.active_depth_strength: float = 0.90
+        self.active_depth_strength: float = 0.75
         self.last_scene_cut: bool = False
 
     def reset(self) -> None:
         self._prev_small = None
         self._ema_disp = None
         self.active_convergence = 0.50
-        self.active_depth_strength = 0.90
+        self.active_depth_strength = 0.75
+
+    @staticmethod
+    def _stabilize_ui_text_regions(disp_01: np.ndarray, small_rgb_01: np.ndarray) -> np.ndarray:
+        """Flatten micro-depth ripples inside dense Windows UI / text regions.
+
+        Detects high-frequency luminance edges (text strokes, icons, window borders) via Sobel
+        gradients, builds a soft text-density mask, and blends disparity toward a smooth local
+        card plane so entire UI windows sit at clean 3D depths while letters stay 100% straight.
+        """
+        luma = (
+            0.299 * small_rgb_01[:, :, 0]
+            + 0.587 * small_rgb_01[:, :, 1]
+            + 0.114 * small_rgb_01[:, :, 2]
+        ).astype(np.float32)
+        gx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3)
+        grad_mag = np.abs(gx) + np.abs(gy)
+
+        # Local edge density over a ~7x7 neighborhood on 224x392 image
+        edge_density = cv2.blur(grad_mag, (9, 9))
+        text_mask = np.clip((edge_density - 0.18) * 2.4, 0.0, 0.82).astype(np.float32)
+
+        planar_disp = cv2.blur(disp_01, (19, 19))
+        return (disp_01 * (1.0 - text_mask) + planar_disp * text_mask).astype(np.float32)
 
     def _compute_auto_depth_strength(
         self, raw_disp: np.ndarray, sad: float, params: Live3DParams, is_cut: bool
     ) -> float:
-        """Compute scene-adaptive 3D depth strength (Auto-Depth).
-
-        - Measures relative depth dynamic range (p95 - p5) / (median + eps) and spatial depth
-          spread so flat scenes/UI/close-ups don't get over-inflated, while rich multi-layer
-          scenes open up cleanly.
-        - Slightly eases depth during rapid camera pans (high SAD) to reduce motion discomfort.
-        - Multiplies by user's `params.strength` so manual fine-tuning still works in Auto mode.
-        """
         p5, p50, p95 = np.percentile(raw_disp, (5.0, 50.0, 95.0))
         rel_span = float(p95 - p5) / (abs(float(p50)) + 1e-3)
-        # Map relative span into comfort gain [0.45, 1.20]
-        scene_gain = float(np.clip(0.45 + 0.55 * min(rel_span / 1.6, 1.35), 0.45, 1.20))
-
-        # Motion comfort attenuation during fast pans (non-cut)
+        scene_gain = float(np.clip(0.50 + 0.52 * min(rel_span / 1.6, 1.35), 0.50, 1.20))
         motion_factor = 1.0 if is_cut else float(np.clip(1.0 - max(0.0, sad - 0.03) * 2.5, 0.75, 1.0))
 
         target_strength = float(np.clip(params.strength * scene_gain * motion_factor, 0.0, 1.50))
@@ -113,14 +182,6 @@ class TemporalDisparityFilter:
     def _compute_auto_convergence(
         self, disp_01: np.ndarray, params: Live3DParams, is_cut: bool
     ) -> float:
-        """Estimate comfortable convergence plane with window-violation guard & pop-out bias.
-
-        - Samples central ROI (where the viewer focuses) at 75th percentile for subject depth.
-        - Checks left/right 8% screen edges to detect objects touching the frame bezel.
-        - Shifts convergence behind the subject by `pop_out_bias` so foreground pops out
-          toward the viewer by the user's preferred distance (or recedes if negative).
-        - Glides smoothly during continuous shots (~300-500ms eye comfort), snaps faster on cuts.
-        """
         h, w = disp_01.shape
         roi = disp_01[int(h * 0.15) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
         focus_depth = float(np.percentile(roi, 75.0))
@@ -150,7 +211,6 @@ class TemporalDisparityFilter:
     def update(
         self, raw_disp: np.ndarray, small_rgb_01: np.ndarray, params: Live3DParams
     ) -> np.ndarray:
-        """Stabilize raw depth and remap into [0, 1] for the NPU MPI Stereo Synthesizer."""
         sad = 0.0
         is_cut = False
         if self._prev_small is not None and self._prev_small.shape == small_rgb_01.shape:
@@ -170,10 +230,15 @@ class TemporalDisparityFilter:
             self._ema_lo = 0.85 * self._ema_lo + 0.15 * lo
             self._ema_hi = 0.85 * self._ema_hi + 0.15 * hi
 
-        norm = np.clip((raw_disp - self._ema_lo) / (self._ema_hi - self._ema_lo + 1e-5), 0.0, 1.0)
+        norm = np.clip((raw_disp - self._ema_lo) / (self._ema_hi - self._ema_lo + 1e-5), 0.0, 1.0).astype(
+            np.float32
+        )
+
+        if params.ui_text_protection:
+            norm = self._stabilize_ui_text_regions(norm, small_rgb_01)
 
         if self._ema_disp is None or is_cut or self._ema_disp.shape != norm.shape:
-            self._ema_disp = norm.astype(np.float32)
+            self._ema_disp = norm
         else:
             a = float(np.clip(params.ema_alpha, 0.05, 1.0))
             self._ema_disp = ((1.0 - a) * self._ema_disp + a * norm).astype(np.float32)
@@ -201,16 +266,8 @@ class TemporalDisparityFilter:
         convergence_plane: float,
         effective_strength: Optional[float] = None,
     ) -> np.ndarray:
-        """Remap [0, 1] normalized disparity using live depth strength, convergence & pop-out cap.
-
-        The NPU MPI synthesizer treats:
-          0.5 = zero-disparity screen plane (convergence)
-          1.0 = max foreground pop-out (+max_shift_px)
-          0.0 = max background recess  (-max_shift_px)
-        """
         eff_str = params.strength if effective_strength is None else effective_strength
         rel = (disp_01 - convergence_plane) * eff_str
-        # Cap foreground pop-out (positive side) independently for eye comfort
         max_pop = float(np.clip(params.max_pop_out, 0.05, 0.50))
         rel = np.clip(rel, -0.50, max_pop)
         mapped = np.clip(rel + 0.5, 0.0, 1.0).astype(np.float32)
@@ -220,10 +277,65 @@ class TemporalDisparityFilter:
             band_start = int(h * 0.86)
             band_h = h - band_start
             if band_h > 1:
-                ramp = np.linspace(0.0, 0.85, band_h, dtype=np.float32)[:, None]
+                ramp = np.linspace(0.0, 0.88, band_h, dtype=np.float32)[:, None]
                 mapped[band_start:, :] = mapped[band_start:, :] * (1.0 - ramp) + 0.5 * ramp
 
         return mapped
+
+
+def fit_frame_preserve_aspect(
+    frame_rgb: np.ndarray, target_w: int, target_h: int
+) -> Tuple[np.ndarray, Tuple[float, float, float, float]]:
+    """Resize `frame_rgb` into `(target_h, target_w)` preserving aspect ratio when mismatched.
+
+    Returns `(fitted_rgb, (x_offset_norm, y_offset_norm, width_norm, height_norm))`.
+    If aspect ratios are within 6%, performs a direct fast resize with `(0, 0, 1, 1)`.
+    """
+    src_h, src_w = frame_rgb.shape[:2]
+    if src_h == target_h and src_w == target_w:
+        return frame_rgb, (0.0, 0.0, 1.0, 1.0)
+
+    src_ar = src_w / max(1, src_h)
+    dst_ar = target_w / max(1, target_h)
+    if abs(src_ar - dst_ar) / dst_ar <= 0.06:
+        return (
+            cv2.resize(frame_rgb, (target_w, target_h), interpolation=cv2.INTER_AREA),
+            (0.0, 0.0, 1.0, 1.0),
+        )
+
+    scale = min(target_w / max(1, src_w), target_h / max(1, src_h))
+    new_w = max(2, int(round(src_w * scale)))
+    new_h = max(2, int(round(src_h * scale)))
+    resized = cv2.resize(frame_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    ox = (target_w - new_w) // 2
+    oy = (target_h - new_h) // 2
+    canvas[oy : oy + new_h, ox : ox + new_w] = resized
+    viewport = (ox / target_w, oy / target_h, new_w / target_w, new_h / target_h)
+    return canvas, viewport
+
+
+def _load_osd_font(size_px: int):
+    """Load a crisp Windows system CJK/Unicode TrueType font for multi-language 3D HUD."""
+    from PIL import ImageFont
+
+    candidates = [
+        r"C:\Windows\Fonts\msjhbd.ttc",
+        r"C:\Windows\Fonts\msjh.ttc",
+        r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\malgunbd.ttf",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size_px)
+            except Exception:
+                continue
+    return ImageFont.load_default()
 
 
 def _build_ort_session(
@@ -234,50 +346,21 @@ def _build_ort_session(
     cache_key: str,
     enable_report: bool = False,
 ):
-    """Create an ONNX Runtime session targeting AMD XDNA 2 NPU (or CPU fallback)."""
-    import onnxruntime as ort
+    """Create an inference session targeting AMD XDNA NPU, Intel AI Boost NPU, or CPU."""
+    from live3d.npu_provider import build_npu_session
 
-    ctx_candidate = model_path.with_name(f"{model_path.stem}_ctx.onnx")
-    use_ctx = backend == "npu" and ctx_candidate.exists()
-    actual_path = ctx_candidate if use_ctx else model_path
-
-    sess_opts = ort.SessionOptions()
-    sess_opts.log_severity_level = 2
-
-    if backend == "npu":
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        if enable_report:
-            os.environ["XLNX_ONNX_EP_REPORT_FILE"] = f"{cache_key}_report.json"
-
-        vai_opts = {
-            "cache_dir": str(cache_dir.resolve()),
-            "cache_key": cache_key,
-            "enable_cache_file_io_in_mem": "0",
-        }
-        if not use_ctx and config_path.exists():
-            vai_opts["config_file"] = str(config_path.resolve())
-
-        print(f"[NPU] Loading {actual_path.name} on VitisAIExecutionProvider (AMD XDNA 2)...")
-        return ort.InferenceSession(
-            str(actual_path),
-            sess_options=sess_opts,
-            providers=["VitisAIExecutionProvider"],
-            provider_options=[vai_opts],
-        )
-
-    if backend == "cpu":
-        print(f"[CPU] Loading {model_path.name} on CPUExecutionProvider (test/fallback mode)...")
-        return ort.InferenceSession(
-            str(model_path),
-            sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
-        )
-
-    raise ValueError(f"Unsupported backend: {backend}. Pure-NPU build supports 'npu' or 'cpu'.")
+    return build_npu_session(
+        model_path=model_path,
+        backend=backend,
+        config_path=config_path,
+        cache_dir=cache_dir,
+        cache_key=cache_key,
+        enable_report=enable_report,
+    )
 
 
 class PureNPULive3DEngine:
-    """Asynchronous single-worker NPU engine (zero AIE context contention, zero GPU compute)."""
+    """Asynchronous NPU stereo engine with decoupled 120Hz 3D Spatial Cursor & Unicode Toast HUD."""
 
     def __init__(
         self,
@@ -292,10 +375,10 @@ class PureNPULive3DEngine:
         from live3d.runtime_paths import (
             get_app_data_dir,
             get_resource_path,
-            register_ryzen_ai_dll_dirs,
+            register_npu_dll_dirs,
         )
 
-        register_ryzen_ai_dll_dirs()
+        register_npu_dll_dirs()
         cfg_depth = config_depth or get_resource_path("vai_ep_config.json")
         cfg_stereo = config_stereo or get_resource_path("vai_ep_config_cnn.json")
         cache = cache_dir or (get_app_data_dir() / "npu_cache")
@@ -303,7 +386,7 @@ class PureNPULive3DEngine:
         self.params = params or Live3DParams()
         self.backend = backend
 
-        self.depth_sess = _build_ort_session(
+        self.depth_sess, self.provider_label = _build_ort_session(
             depth_model,
             backend=backend,
             config_path=cfg_depth,
@@ -311,7 +394,7 @@ class PureNPULive3DEngine:
             cache_key=f"{depth_model.stem}_bf16",
             enable_report=True,
         )
-        self.stereo_sess = _build_ort_session(
+        self.stereo_sess, _ = _build_ort_session(
             stereo_model,
             backend=backend,
             config_path=cfg_stereo if cfg_stereo.exists() else cfg_depth,
@@ -331,20 +414,31 @@ class PureNPULive3DEngine:
         self.synth_h, self.synth_w = int(s_rgb_inp.shape[2]), int(s_rgb_inp.shape[3])
 
         print(
-            f"[Engine] Depth input: {self.depth_w}x{self.depth_h} | "
-            f"NPU Stereo Synth: {self.synth_w}x{self.synth_h} per eye "
-            f"(Full-SBS {self.synth_w * 2}x{self.synth_h})"
+            f"[Engine] {self.provider_label} | Depth: {self.depth_w}x{self.depth_h} | "
+            f"Stereo MPI: {self.synth_w}x{self.synth_h}/eye (Buffer {self.synth_w * 2}x{self.synth_h})"
         )
 
         self._temporal = TemporalDisparityFilter()
         self._last_mapped_disp = np.full((1, 1, self.depth_h, self.depth_w), 0.5, dtype=np.float32)
 
+        # Pre-allocated contiguous float32 NPU input buffers (zero per-frame heap churn!)
+        self._d_inp_buf = np.empty((1, 3, self.depth_h, self.depth_w), dtype=np.float32)
+        self._s_rgb_buf = np.empty((1, 3, self.synth_h, self.synth_w), dtype=np.float32)
+
         self._in_lock = threading.Lock()
         self._out_lock = threading.Lock()
         self._pending_rgb: Optional[np.ndarray] = None
-        self._latest_sbs_bgr: Optional[np.ndarray] = None
-        self._cursor_norm: Optional[tuple[float, float]] = None
-        self._frame_idx = 0
+        self._clean_sbs_bgr: Optional[np.ndarray] = None
+        self._clean_disp_hw: np.ndarray = np.full((self.depth_h, self.depth_w), 0.5, dtype=np.float32)
+        self._viewport: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        self._frame_seq: int = 0
+        self._frame_idx: int = 0
+
+        # Toast HUD timer & cached multi-language TrueType HUD bitmap
+        self._toast_until: float = time.perf_counter() + 3.5
+        self._toast_banner: str = ""
+        self._osd_cache_key: Tuple[str, str, int] = ("", "", 0)
+        self._osd_cache_bgr: Optional[np.ndarray] = None
 
         self.fps: float = 0.0
         self.depth_ms: float = 0.0
@@ -362,101 +456,202 @@ class PureNPULive3DEngine:
     def active_depth_strength(self) -> float:
         return self._temporal.active_depth_strength
 
-    def set_cursor_norm(self, norm_xy: Optional[tuple[float, float]]) -> None:
-        """Update normalized cursor position (0..1, 0..1) on the output monitor for stereo cursor."""
-        self._cursor_norm = norm_xy
+    @property
+    def frame_seq(self) -> int:
+        return self._frame_seq
+
+    def is_toast_visible(self) -> bool:
+        return time.perf_counter() < self._toast_until
+
+    def notify_toast(self, banner: str = "", duration_sec: float = 2.8) -> None:
+        """Pop up the stereo-safe HUD toast for `duration_sec` seconds."""
+        self._toast_banner = banner
+        self._toast_until = time.perf_counter() + duration_sec
 
     def submit_frame(self, rgb_uint8: np.ndarray) -> None:
         """Submit latest captured RGB frame (drops stale frames to keep latency minimal)."""
         with self._in_lock:
             self._pending_rgb = rgb_uint8
 
-    def get_latest_output_bgr(self) -> Optional[np.ndarray]:
-        """Return latest NPU-generated output image (HxWx3 BGR uint8 for Win32 GDI blit)."""
-        with self._out_lock:
-            return self._latest_sbs_bgr
-
     def stop(self) -> None:
         self._running = False
         self._thread.join(timeout=2.0)
 
-    def _draw_stereo_cursor(self, bgr: np.ndarray) -> np.ndarray:
-        """Draw a synchronized dual-eye pointer at zero parallax so SBS displays fuse 1 crisp cursor."""
-        p = self.params
-        pos = self._cursor_norm
-        if not p.stereo_cursor or pos is None:
-            return bgr
-        nx, ny = pos
-        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
-            return bgr
+    def render_presentable_frame(
+        self, source_cursor_norm: Optional[Tuple[float, float]] = None
+    ) -> Optional[np.ndarray]:
+        """Composite 120Hz Depth-Snapped 3D Spatial Cursor & Toast HUD onto latest NPU frame."""
+        with self._out_lock:
+            if self._clean_sbs_bgr is None:
+                return None
+            base = self._clean_sbs_bgr
+            disp_hw = self._clean_disp_hw
+            vp = self._viewport
 
+        p = self.params
+        now = time.perf_counter()
+        need_osd = p.osd_mode == "always" or (p.osd_mode == "toast" and now < self._toast_until)
+        need_cursor = p.stereo_cursor and source_cursor_norm is not None
+
+        if not need_osd and not need_cursor:
+            return base
+
+        out = base.copy()
+        if need_cursor and source_cursor_norm is not None:
+            self._draw_depth_snapped_cursor(out, disp_hw, source_cursor_norm, vp)
+        if need_osd:
+            self._draw_osd(out)
+        return out
+
+    def _draw_depth_snapped_cursor(
+        self,
+        bgr: np.ndarray,
+        disp_hw: np.ndarray,
+        src_cursor: Tuple[float, float],
+        viewport: Tuple[float, float, float, float],
+    ) -> None:
+        """Draw a binocular 3D Spatial Cursor snapped to the surface depth under the pointer."""
+        sx_n, sy_n = src_cursor
+        if not (0.0 <= sx_n <= 1.0 and 0.0 <= sy_n <= 1.0):
+            return
+
+        vx, vy, vw, vh = viewport
+        nx = vx + sx_n * vw
+        ny = vy + sy_n * vh
+
+        dh, dw = disp_hw.shape
+        dy = min(dh - 1, max(0, int(ny * dh)))
+        dx = min(dw - 1, max(0, int(nx * dw)))
+        local_d = float(disp_hw[dy, dx])
+        max_shift = max(8.0, self.synth_w * 0.014)
+        shift_px = int(round((local_d - 0.5) * 2.0 * max_shift * 0.85 + 1.5))
+
+        p = self.params
         h, w = bgr.shape[:2]
         if p.output_mode in ("full_sbs", "half_sbs"):
             half_w = w // 2
-            sx = 0.5 if p.output_mode == "half_sbs" else 1.0
+            aspect_x = 0.55 if p.output_mode == "half_sbs" else 1.0
+            scale_ui = max(1.0, h / 600.0)
             cy = int(ny * h)
-            for base_x in (0, half_w):
-                cx = base_x + int(nx * half_w)
+
+            for eye_idx, base_x in enumerate((0, half_w)):
+                eye_sign = 1 if eye_idx == 0 else -1
+                cx = base_x + int(nx * half_w) + eye_sign * shift_px
+                cx = max(base_x + 1, min(base_x + half_w - 2, cx))
+
                 pts = np.array(
                     [
                         [cx, cy],
-                        [cx, cy + 16],
-                        [cx + int(round(4 * sx)), cy + 12],
-                        [cx + int(round(8 * sx)), cy + 19],
-                        [cx + int(round(10 * sx)), cy + 17],
-                        [cx + int(round(6 * sx)), cy + 11],
-                        [cx + int(round(12 * sx)), cy + 11],
+                        [cx, cy + int(round(18 * scale_ui))],
+                        [cx + int(round(5 * aspect_x * scale_ui)), cy + int(round(14 * scale_ui))],
+                        [cx + int(round(9 * aspect_x * scale_ui)), cy + int(round(21 * scale_ui))],
+                        [cx + int(round(12 * aspect_x * scale_ui)), cy + int(round(19 * scale_ui))],
+                        [cx + int(round(8 * aspect_x * scale_ui)), cy + int(round(12 * scale_ui))],
+                        [cx + int(round(14 * aspect_x * scale_ui)), cy + int(round(12 * scale_ui))],
                     ],
                     dtype=np.int32,
                 )
+                cv2.polylines(bgr, [pts], True, (15, 23, 42), 2, cv2.LINE_AA)
                 cv2.fillPoly(bgr, [pts], (255, 255, 255))
-                cv2.polylines(bgr, [pts], True, (0, 0, 0), 1, cv2.LINE_AA)
         else:
             cx, cy = int(nx * w), int(ny * h)
-            cv2.circle(bgr, (cx, cy), 5, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.circle(bgr, (cx, cy), 6, (0, 0, 0), 2, cv2.LINE_AA)
             cv2.circle(bgr, (cx, cy), 4, (255, 255, 255), -1, cv2.LINE_AA)
-        return bgr
 
-    def _draw_osd(self, bgr: np.ndarray) -> np.ndarray:
-        """Draw stereo-safe cursor + compact HUD at the top of each eye view."""
-        bgr = self._draw_stereo_cursor(bgr)
+    def _get_cached_osd_strip(self, text: str, max_w: int, output_mode: str) -> Optional[np.ndarray]:
+        """Render a crisp TrueType multi-language HUD pill and cache the BGR array."""
+        key = (text, output_mode, max_w)
+        if self._osd_cache_key == key and self._osd_cache_bgr is not None:
+            return self._osd_cache_bgr
+
+        try:
+            from PIL import Image, ImageDraw
+
+            font_px = 14 if output_mode != "half_sbs" else 15
+            font = _load_osd_font(font_px)
+            dummy = Image.new("RGB", (16, 16))
+            d0 = ImageDraw.Draw(dummy)
+            bbox = d0.textbbox((0, 0), text, font=font)
+            tw = max(40, bbox[2] - bbox[0])
+            th = max(14, bbox[3] - bbox[1])
+
+            pad_x, pad_y = 12, 6
+            box_w = min(max_w, tw + pad_x * 2)
+            box_h = th + pad_y * 2
+
+            img = Image.new("RGB", (box_w, box_h), (15, 23, 42))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((0, 0, box_w - 1, box_h - 1), outline=(14, 165, 233), width=1)
+            draw.text((pad_x, pad_y - bbox[1]), text, font=font, fill=(165, 243, 252))
+
+            rgb = np.asarray(img, dtype=np.uint8)
+            if output_mode == "half_sbs":
+                # Pre-compress 0.62x horizontally so Half-SBS 2x stretch renders natural proportions
+                squished_w = max(32, min(max_w, int(round(box_w * 0.62))))
+                rgb = cv2.resize(rgb, (squished_w, box_h), interpolation=cv2.INTER_AREA)
+
+            bgr_strip = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            self._osd_cache_key = key
+            self._osd_cache_bgr = bgr_strip
+            return bgr_strip
+        except Exception:
+            return None
+
+    def _draw_osd(self, bgr: np.ndarray) -> None:
+        """Stamp cached multi-language stereo HUD pill at comfortable +2px foreground parallax."""
         p = self.params
-        if not p.show_osd:
-            return bgr
         d_tag = "AUTO" if p.auto_depth else "MAN"
         c_tag = "AUTO" if p.auto_convergence else "MAN"
-        text = (
-            f"NPU {self.fps:.0f}fps | "
-            f"Depth({d_tag}):{self.active_depth_strength:.2f} | "
-            f"Pop:{p.pop_out_bias:+.2f} | "
-            f"Conv({c_tag}):{self.active_convergence:.2f} | {p.exit_hotkey_label}:Exit"
+        prof_lbl = get_profile_label(p.scene_profile)
+        extra = (
+            f"  |  {self._toast_banner}"
+            if self._toast_banner and time.perf_counter() < self._toast_until
+            else ""
         )
+        text = (
+            f"{prof_lbl} • {self.provider_label} {self.fps:.0f}fps  |  "
+            f"Depth({d_tag}) {self.active_depth_strength:.2f}  |  "
+            f"Pop {p.pop_out_bias:+.2f}  |  "
+            f"Conv({c_tag}) {self.active_convergence:.2f}  |  {p.exit_hotkey_label}{extra}"
+        )
+
         h, w = bgr.shape[:2]
         if p.output_mode in ("full_sbs", "half_sbs"):
             half_w = w // 2
-            scale = 0.45 if p.output_mode == "full_sbs" else 0.34
-            box_w = min(half_w - 14, 620 if p.output_mode == "full_sbs" else 440)
-            for ox in (8, half_w + 8):
-                cv2.rectangle(bgr, (ox - 4, 6), (ox + box_w, 28), (0, 0, 0), -1)
-                cv2.putText(
-                    bgr, text, (ox, 22), cv2.FONT_HERSHEY_SIMPLEX, scale, (80, 255, 160), 1, cv2.LINE_AA
-                )
+            strip = self._get_cached_osd_strip(text, max_w=max(64, half_w - 28), output_mode=p.output_mode)
+            if strip is not None:
+                sh, sw = strip.shape[:2]
+                if 10 + sh < h:
+                    # +2px binocular parallax -> floats gently in front of screen plane
+                    lx = min(half_w - sw - 2, 14)
+                    rx = max(half_w + 2, half_w + 10)
+                    if lx >= 0 and rx + sw <= w:
+                        bgr[10 : 10 + sh, lx : lx + sw] = strip
+                        bgr[10 : 10 + sh, rx : rx + sw] = strip
+                        return
+            # ASCII fallback
+            scale = 0.42 if p.output_mode == "full_sbs" else 0.35
+            for ox in (12, half_w + 12):
+                cv2.rectangle(bgr, (ox - 6, 8), (ox + half_w - 24, 32), (15, 23, 42), -1)
+                cv2.putText(bgr, text, (ox, 25), cv2.FONT_HERSHEY_SIMPLEX, scale, (125, 249, 255), 1, cv2.LINE_AA)
         else:
-            cv2.rectangle(bgr, (8, 6), (620, 30), (0, 0, 0), -1)
-            cv2.putText(
-                bgr, text, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (80, 255, 160), 1, cv2.LINE_AA
-            )
-        return bgr
+            strip = self._get_cached_osd_strip(text, max_w=max(64, w - 24), output_mode="anaglyph")
+            if strip is not None:
+                sh, sw = strip.shape[:2]
+                if 10 + sh < h and 10 + sw <= w:
+                    bgr[10 : 10 + sh, 10 : 10 + sw] = strip
+                    return
+            cv2.rectangle(bgr, (8, 8), (min(w - 12, 720), 32), (15, 23, 42), -1)
+            cv2.putText(bgr, text, (14, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (125, 249, 255), 1, cv2.LINE_AA)
 
-    def _format_output_bgr(self, sbs_chw: np.ndarray, disp_hw: np.ndarray) -> np.ndarray:
-        """Convert NPU Full-SBS [1, 3, H, 2*W] float32 into BGR uint8 for Win32 display."""
+    def _format_clean_bgr(self, sbs_chw: np.ndarray, disp_hw: np.ndarray) -> np.ndarray:
+        """Convert NPU Full-SBS [1, 3, H, 2*W] float32 into full-resolution BGR uint8."""
         p = self.params
         if p.debug_depth:
             vis = np.clip(disp_hw * 255.0, 0, 255).astype(np.uint8)
-            vis = cv2.resize(vis, (self.synth_w, self.synth_h), interpolation=cv2.INTER_NEAREST)
+            vis = cv2.resize(vis, (self.synth_w, self.synth_h), interpolation=cv2.INTER_LINEAR)
             vis_bgr = cv2.applyColorMap(vis, cv2.COLORMAP_INFERNO)
-            out = np.concatenate([vis_bgr, vis_bgr], axis=1)
-            return self._draw_osd(out)
+            return np.concatenate([vis_bgr, vis_bgr], axis=1)
 
         sbs_rgb = np.clip(sbs_chw[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
 
@@ -464,20 +659,17 @@ class PureNPULive3DEngine:
             left = sbs_rgb[:, : self.synth_w, :]
             right = sbs_rgb[:, self.synth_w :, :]
             anaglyph_bgr = np.empty_like(left)
-            anaglyph_bgr[:, :, 0] = right[:, :, 2]  # B
-            anaglyph_bgr[:, :, 1] = right[:, :, 1]  # G
-            anaglyph_bgr[:, :, 2] = left[:, :, 0]   # R
-            return self._draw_osd(anaglyph_bgr)
+            anaglyph_bgr[:, :, 0] = right[:, :, 2]
+            anaglyph_bgr[:, :, 1] = right[:, :, 1]
+            anaglyph_bgr[:, :, 2] = left[:, :, 0]
+            return anaglyph_bgr
 
-        sbs_bgr = cv2.cvtColor(sbs_rgb, cv2.COLOR_RGB2BGR)
-        if p.output_mode == "half_sbs":
-            sbs_bgr = cv2.resize(sbs_bgr, (self.synth_w, self.synth_h), interpolation=cv2.INTER_AREA)
-
-        return self._draw_osd(sbs_bgr)
+        return cv2.cvtColor(sbs_rgb, cv2.COLOR_RGB2BGR)
 
     def _worker_loop(self) -> None:
         t_stat = time.perf_counter()
         frames = 0
+        inv_255 = np.float32(1.0 / 255.0)
 
         while self._running:
             with self._in_lock:
@@ -491,16 +683,19 @@ class PureNPULive3DEngine:
             self._frame_idx += 1
             stride = max(1, int(self.params.depth_stride))
 
-            # --- Stage 1: Monocular Depth on AMD XDNA 2 NPU ---
+            # Fit source frame cleanly preserving aspect ratio
+            synth_rgb, viewport = fit_frame_preserve_aspect(frame_rgb, self.synth_w, self.synth_h)
+
+            # --- Stage 1: Monocular Depth on AMD XDNA / Intel AI Boost NPU ---
             if (self._frame_idx - 1) % stride == 0:
                 t0 = time.perf_counter()
                 small = cv2.resize(
-                    frame_rgb, (self.depth_w, self.depth_h), interpolation=cv2.INTER_AREA
+                    synth_rgb, (self.depth_w, self.depth_h), interpolation=cv2.INTER_AREA
                 )
-                small_01 = small.astype(np.float32) * (1.0 / 255.0)
-                d_inp = np.ascontiguousarray(((small_01.transpose(2, 0, 1) - _MEAN) / _STD)[None, ...])
+                small_01 = small.astype(np.float32) * inv_255
+                np.divide(small_01.transpose(2, 0, 1) - _MEAN, _STD, out=self._d_inp_buf[0])
 
-                raw_disp = self.depth_sess.run(None, {self.depth_in_name: d_inp})[0].squeeze()
+                raw_disp = self.depth_sess.run(None, {self.depth_in_name: self._d_inp_buf})[0].squeeze()
                 mapped = self._temporal.update(raw_disp, small_01, self.params)
                 self._last_mapped_disp = np.ascontiguousarray(mapped[None, None, :, :])
                 self.depth_ms = (time.perf_counter() - t0) * 1000.0
@@ -522,31 +717,25 @@ class PureNPULive3DEngine:
                     )
                     self._last_mapped_disp = np.ascontiguousarray(mapped[None, None, :, :])
 
-            # --- Stage 2: Pure-NPU MPI Stereo Synthesis on AMD XDNA 2 NPU ---
+            # --- Stage 2: Pure-NPU MPI Stereo Synthesis on AMD XDNA / Intel AI Boost NPU ---
             t1 = time.perf_counter()
-            if frame_rgb.shape[0] != self.synth_h or frame_rgb.shape[1] != self.synth_w:
-                synth_rgb = cv2.resize(
-                    frame_rgb, (self.synth_w, self.synth_h), interpolation=cv2.INTER_AREA
-                )
-            else:
-                synth_rgb = frame_rgb
-
-            s_rgb_inp = np.ascontiguousarray(
-                (synth_rgb.astype(np.float32) * (1.0 / 255.0)).transpose(2, 0, 1)[None, ...]
-            )
+            np.multiply(synth_rgb.transpose(2, 0, 1), inv_255, out=self._s_rgb_buf[0], casting="unsafe")
 
             sbs_chw = self.stereo_sess.run(
                 None,
                 {
-                    self.stereo_rgb_name: s_rgb_inp,
+                    self.stereo_rgb_name: self._s_rgb_buf,
                     self.stereo_disp_name: self._last_mapped_disp,
                 },
             )[0]
             self.synth_ms = (time.perf_counter() - t1) * 1000.0
 
-            out_bgr = self._format_output_bgr(sbs_chw, self._last_mapped_disp[0, 0])
+            clean_bgr = self._format_clean_bgr(sbs_chw, self._last_mapped_disp[0, 0])
             with self._out_lock:
-                self._latest_sbs_bgr = out_bgr
+                self._clean_sbs_bgr = clean_bgr
+                self._clean_disp_hw = self._last_mapped_disp[0, 0].copy()
+                self._viewport = viewport
+                self._frame_seq += 1
 
             frames += 1
             now = time.perf_counter()

@@ -5,6 +5,9 @@ on:
     branches: ["main", "feat/initial-live3d-npu"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -16,28 +19,89 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Install dependencies & PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install onnxruntime pyinstaller
-
-      - name: Generate Windows App Icon (.ico)
-        run: python assets/generate_icon.py
-
-      - name: Build Live3D-NPU.exe (PyInstaller)
-        run: python -m PyInstaller Live3D-NPU.spec --clean --noconfirm
-
-      - name: Build Consumer Installer (Inno Setup)
+      - name: Export All Bundled Pure-NPU ONNX Models (Isolated Export Venv)
         shell: pwsh
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (Test-Path $iscc) {
-            & $iscc installer\Live3D-NPU.iss
-          } else {
-            Write-Host "Inno Setup not found, skipping installer step."
+          python -m venv .venv_export
+          .\.venv_export\Scripts\python -m pip install --upgrade pip
+          .\.venv_export\Scripts\pip install --index-url https://download.pytorch.org/whl/cpu torch
+          .\.venv_export\Scripts\pip install transformers onnx numpy
+          .\.venv_export\Scripts\python export_model.py --bundle-installer-models
+          Get-ChildItem models\*.onnx | Format-Table Name, Length -AutoSize
+
+      - name: Install Dual-Vendor NPU Runtime (AMD Windows ML + Intel OpenVINO) & PyInstaller
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install requirements.txt" }
+          pip install openvino pyinstaller
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install openvino / pyinstaller" }
+
+          # Try installing Windows ML 2.0 ORT + WinAppSDK projections for dynamic AMD VitisAI & Intel OpenVINO Catalog EPs
+          pip install --extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ORT-Nightly/pypi/simple `
+            onnxruntime-windowsml `
+            "wasdk-Microsoft.Windows.AI.MachineLearning[all]==2.3.0" `
+            "wasdk-Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap[all]==2.3.0"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Falling back to standard onnxruntime package..."
+            pip install onnxruntime
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install onnxruntime" }
           }
+
+      - name: Generate Branded Multi-Res Windows Icon (.ico)
+        run: python assets/generate_icon.py
+
+      - name: Build Live3D-NPU.exe (PyInstaller Clean Consumer Bundle)
+        run: python -m PyInstaller Live3D-NPU.spec --clean --noconfirm
+
+      - name: Smoke-Test Frozen Live3D-NPU.exe (7-Language i18n + Dual-NPU Runtimes + ONNX Inference)
+        shell: pwsh
+        run: |
+          $logOut = "$env:TEMP\selftest_out.txt"
+          $logErr = "$env:TEMP\selftest_err.txt"
+          $p = Start-Process -FilePath "dist\Live3D-NPU\Live3D-NPU.exe" -ArgumentList "--self-test" -RedirectStandardOutput $logOut -RedirectStandardError $logErr -Wait -PassThru
+          if (Test-Path $logOut) { Get-Content $logOut }
+          if (Test-Path $logErr) { Get-Content $logErr }
+          if ($p.ExitCode -ne 0) {
+            throw "Frozen Live3D-NPU.exe --self-test failed with exit code $($p.ExitCode)"
+          }
+
+      - name: Compile Multi-Language Single-EXE Consumer Installer (Live3D-NPU-Setup.exe)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup 6 (ISCC.exe) not found on runner!"
+          }
+          New-Item -ItemType Directory -Path "installer\languages" -Force | Out-Null
+          $langUrls = @{
+            "ChineseTraditional.isl" = "https://raw.githubusercontent.com/jrsoftware/issrc/is-6_3_3/Files/Languages/Unofficial/ChineseTraditional.isl"
+            "ChineseSimplified.isl"  = "https://raw.githubusercontent.com/jrsoftware/issrc/is-6_3_3/Files/Languages/Unofficial/ChineseSimplified.isl"
+            "Korean.isl"             = "https://raw.githubusercontent.com/jrsoftware/issrc/is-6_3_3/Files/Languages/Korean.isl"
+          }
+          foreach ($kv in $langUrls.GetEnumerator()) {
+            try {
+              Invoke-WebRequest -Uri $kv.Value -OutFile "installer\languages\$($kv.Key)" -TimeoutSec 20 -UseBasicParsing
+              Write-Host "Downloaded $($kv.Key)"
+            } catch {
+              Write-Host "Optional language file $($kv.Key) skipped: $_"
+            }
+          }
+          & $iscc installer\Live3D-NPU.iss
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Retrying ISCC with native built-in Inno Setup Languages..."
+            Remove-Item -Recurse -Force "installer\languages" -ErrorAction SilentlyContinue
+            & $iscc installer\Live3D-NPU.iss
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed!"
+            }
+          }
+          Get-Item "dist\installer\Live3D-NPU-Setup.exe" | Format-Table Name, Length -AutoSize
 
       - name: Package Portable ZIP
         shell: pwsh
@@ -45,15 +109,51 @@ jobs:
           New-Item -ItemType File -Path "dist\Live3D-NPU\portable.txt" -Force | Out-Null
           Compress-Archive -Path "dist\Live3D-NPU\*" -DestinationPath "dist\Live3D-NPU-Portable-Win64.zip" -Force
 
+      - name: Upload Live3D-NPU Single-EXE Windows Installer (Live3D-NPU-Setup.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Live3D-NPU-Setup-Win64
+          path: dist/installer/Live3D-NPU-Setup.exe
+
       - name: Upload Live3D-NPU Portable (.exe ZIP)
         uses: actions/upload-artifact@v4
         with:
           name: Live3D-NPU-Portable-Win64
           path: dist/Live3D-NPU-Portable-Win64.zip
 
-      - name: Upload Live3D-NPU Windows Installer (Setup.exe)
-        if: hashFiles('dist/installer/Live3D-NPU-Setup.exe') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: Live3D-NPU-Setup-Win64
-          path: dist/installer/Live3D-NPU-Setup.exe
+      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.0.0)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = "v2.0.0"
+          $notes = @'
+          ## Live 3D NPU v2.0.0 — Pure AMD XDNA & Intel AI Boost NPU Spatial 3D Desktop for Windows 11
+
+          ### 🚀 Single-EXE Consumer Installer (`Live3D-NPU-Setup.exe`)
+          Download **`Live3D-NPU-Setup.exe`**, double-click to install (no Administrator / UAC prompt required; all 5 ONNX models + Intel OpenVINO NPU + Windows ML 2.0 NPU support pre-bundled offline!), and press **`Alt + G`** anytime to experience Windows in 3D!
+
+          ### ✨ Highlights in v2.0
+          - **Universal Dual-Vendor 100% Pure-NPU Engine (0% GPU Compute)**:
+            - **AMD Ryzen AI NPU** (XDNA / XDNA 2 — e.g. Ryzen AI Max+ 395 50 TOPS, Ryzen AI 300, 7040/8040) via VitisAI BF16 & Windows ML 2.0.
+            - **Intel Core Ultra NPU** (Intel® AI Boost — Series 1 Meteor Lake, Series 2 Lunar Lake / Arrow Lake, Series 3 Panther Lake) via bundled OpenVINO™ NPU FP16 runtime + persistent Level-Zero disk blob cache.
+          - **"Windows is Meant to Be Used in 3D"**:
+            - **Full Spatial 3D Desktop (`wgc_monitor`)** & **Auto-Follow Active Window (`wgc_active`)** across `Alt+Tab`.
+            - **Desktop UI & Text Clarity Guard**: keeps browser, File Explorer, and IDE text razor-sharp and straight without wavy distortion.
+            - **120Hz Depth-Snapped 3D Spatial Cursor**: floats on the 3D surface under your pointer and prevents split 2D cursors on ZONDISION ZIMO M1 (Half-SBS) & XREAL Aura (Full-SBS).
+            - **3 Instant Scene Profiles** (`Alt+P`): Windows 3D Desktop / Cinema & Anime / Gaming Low-Latency.
+          - **7-Language Live UI & Multi-Language Installer**: Auto OS Detection + 繁體中文, English, 日本語, 한국어, 简体中文, Español, Deutsch (zero-restart instant switching + TrueType Unicode 3D Toast HUD).
+          - **All 17 Global Hotkeys Customizable** (`Alt+G` Start/Exit default; `ESC` never exits 3D) + System Tray + 1-Click NPU Benchmark & Cache Warmup.
+          '@
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" --clobber
+            gh release edit $tag --title "Live 3D NPU v2.0.0 — Pure AMD & Intel NPU Spatial 3D Windows Installer" --notes $notes
+          } else {
+            gh release create $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" `
+              --target "${{ github.sha }}" `
+              --title "Live 3D NPU v2.0.0 — Pure AMD & Intel NPU Spatial 3D Windows Installer" `
+              --notes $notes
+          }

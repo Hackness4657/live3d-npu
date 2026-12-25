@@ -1,18 +1,131 @@
-"""Zero-GPU Windows Display Presenter & Win32 Monitor/Window Enumeration.
+"""Zero-GPU Windows Display Presenter, Source-Rect Cursor Mapper & Crash-Safe Cursor Cloak.
 
 Uses native Win32 GDI (`StretchDIBits`) via ctypes to present NPU-synthesized
-Full-SBS frames directly onto the XREAL Aura extended display with 0% GPU compute
-usage and zero OpenGL/GLFW dependencies.
+Half-SBS / Full-SBS frames directly onto ZONDISION ZIMO M1 or XREAL Aura displays
+with 0% GPU compute usage, flicker-free `WM_ERASEBKGND`, 1:1 source-capture cursor
+mapping, and an optional crash-proof watchdog-protected system cursor cloak.
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
+import os
+import subprocess
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+
+# Standard Win32 OCR_* system cursor IDs
+_OCR_CURSOR_IDS = (
+    32512,  # OCR_NORMAL (Arrow)
+    32513,  # OCR_IBEAM
+    32514,  # OCR_WAIT
+    32515,  # OCR_CROSS
+    32516,  # OCR_UP
+    32642,  # OCR_SIZENWSE
+    32643,  # OCR_SIZENESW
+    32644,  # OCR_SIZEWE
+    32645,  # OCR_SIZENS
+    32646,  # OCR_SIZEALL
+    32648,  # OCR_NO
+    32649,  # OCR_HAND
+    32650,  # OCR_APPSTARTING
+)
+SPI_SETCURSORS = 0x0057
+
+
+def restore_system_cursors() -> None:
+    """Immediately restore all Windows system cursors from the active OS cursor scheme."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
+    except Exception:
+        pass
+
+
+def run_cursor_watchdog_cli(parent_pid: int) -> int:
+    """Watchdog subprocess (`--cursor-watchdog <pid>`): restores OS cursors if parent crashes."""
+    if sys.platform != "win32" or parent_pid <= 0:
+        return 0
+    SYNCHRONIZE = 0x00100000
+    INFINITE = 0xFFFFFFFF
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+    if handle:
+        try:
+            kernel32.WaitForSingleObject(handle, INFINITE)
+        finally:
+            kernel32.CloseHandle(handle)
+    restore_system_cursors()
+    return 0
+
+
+class SystemCursorCloak:
+    """Crash-safe Windows 2D hardware cursor hider for single-monitor Click-Through 3D mode.
+
+    On glasses-free Half-SBS monitors like ZIMO M1, Windows' native 2D hardware cursor sits
+    above a click-through window and gets optically split into 2 cursors. When enabled by the
+    user, this replaces standard OS cursors with a 16x16 transparent cursor while spawning an
+    out-of-process watchdog that calls `SPI_SETCURSORS` if the app ever terminates unexpectedly.
+    """
+
+    def __init__(self) -> None:
+        self._active = False
+        self._watchdog_started = False
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _ensure_watchdog(self) -> None:
+        if self._watchdog_started or sys.platform != "win32":
+            return
+        from live3d.runtime_paths import is_frozen
+
+        pid_str = str(os.getpid())
+        if is_frozen():
+            cmd = [sys.executable, "--cursor-watchdog", pid_str]
+        else:
+            main_py = Path(__file__).resolve().parent.parent / "main.py"
+            cmd = [sys.executable, str(main_py), "--cursor-watchdog", pid_str]
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+            self._watchdog_started = True
+        except Exception as exc:
+            print(f"[CursorCloak] Watchdog spawn note: {exc}")
+
+    def enable(self) -> None:
+        if sys.platform != "win32" or self._active:
+            return
+        self._ensure_watchdog()
+        user32 = ctypes.windll.user32
+        # 16x16 monochrome transparent cursor: AND mask = all 1s (0xFF), XOR mask = all 0s (0x00)
+        and_mask = (ctypes.c_ubyte * 32)(*([0xFF] * 32))
+        xor_mask = (ctypes.c_ubyte * 32)(*([0x00] * 32))
+        hcur = user32.CreateCursor(0, 0, 0, 16, 16, ctypes.byref(and_mask), ctypes.byref(xor_mask))
+        if not hcur:
+            return
+        try:
+            for cid in _OCR_CURSOR_IDS:
+                copy_h = user32.CopyIcon(hcur)
+                if copy_h:
+                    user32.SetSystemCursor(copy_h, cid)
+            self._active = True
+            atexit.register(restore_system_cursors)
+        finally:
+            user32.DestroyCursor(hcur)
+
+    def disable(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        restore_system_cursors()
 
 
 @dataclass
@@ -43,7 +156,6 @@ def list_monitors() -> List[MonitorInfo]:
         return [MonitorInfo(index=1, x=0, y=0, width=1920, height=1080, is_primary=True)]
 
     user32 = ctypes.windll.user32
-    # Enable Per-Monitor DPI awareness so resolutions report real physical pixels (e.g. 3840x2160)
     try:
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
@@ -92,11 +204,16 @@ def list_visible_windows() -> List[str]:
         return []
 
     user32 = ctypes.windll.user32
+    own_pid = os.getpid()
     titles: List[str] = []
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-    def _cb(hwnd, lparam):
+    def _cb(hwnd, _lparam):
         if not user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own_pid:
             return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
@@ -104,7 +221,7 @@ def list_visible_windows() -> List[str]:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if title and title not in ("Program Manager", "Live 3D Aura (Pure NPU)"):
+        if title and title not in ("Program Manager", "Windows Input Experience"):
             titles.append(title)
         return True
 
@@ -113,13 +230,7 @@ def list_visible_windows() -> List[str]:
 
 
 class Win32BorderlessPresenter:
-    """Zero-GPU borderless fullscreen window on Windows using native GDI StretchDIBits.
-
-    Automatically sets `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+ / Windows 11) so the
-    3D overlay is invisible to WGC/DXGI capture (enabling single-monitor ZIMO M1 usage
-    with zero hall-of-mirrors feedback). Optionally supports `click_through=True` so
-    mouse/keyboard input passes directly to the underlying game or browser.
-    """
+    """Zero-GPU borderless fullscreen window on Windows using native GDI StretchDIBits."""
 
     def __init__(
         self,
@@ -127,6 +238,7 @@ class Win32BorderlessPresenter:
         title: str = "Live 3D Aura (Pure NPU)",
         windowed_preview: bool = False,
         click_through: bool = False,
+        output_mode: str = "half_sbs",
         on_key: Optional[Callable[[int], None]] = None,
     ) -> None:
         if sys.platform != "win32":
@@ -137,6 +249,7 @@ class Win32BorderlessPresenter:
         self.kernel32 = ctypes.windll.kernel32
         self.on_key = on_key
         self.closed = False
+        self._click_through = click_through and not windowed_preview
 
         WS_POPUP = 0x80000000
         WS_VISIBLE = 0x10000000
@@ -145,10 +258,12 @@ class Win32BorderlessPresenter:
         WS_EX_TRANSPARENT = 0x00000020
         WS_EX_LAYERED = 0x00080000
         WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
         LWA_ALPHA = 0x00000002
         WDA_EXCLUDEFROMCAPTURE = 0x00000011
         WM_DESTROY = 0x0002
         WM_CLOSE = 0x0010
+        WM_ERASEBKGND = 0x0014
         WM_KEYDOWN = 0x0100
         CS_HREDRAW = 0x0002
         CS_VREDRAW = 0x0001
@@ -196,6 +311,8 @@ class Win32BorderlessPresenter:
         self._bmi.biCompression = 0  # BI_RGB
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_ERASEBKGND:
+                return 1  # Suppress GDI background erase flicker
             if msg == WM_KEYDOWN:
                 if self.on_key is not None:
                     self.on_key(int(wparam))
@@ -223,10 +340,15 @@ class Win32BorderlessPresenter:
             style = WS_OVERLAPPEDWINDOW | WS_VISIBLE
             ex_style = 0
             x, y = monitor.x + 80, monitor.y + 80
-            w, h = min(1280, monitor.width - 160), min(720, monitor.height - 160)
+            if output_mode == "full_sbs":
+                w = min(1440, max(640, monitor.width - 160))
+                h = int(round(w * 10 / 32))
+            else:
+                w = min(1280, max(640, monitor.width - 160))
+                h = int(round(w * 9 / 16))
         else:
             style = WS_POPUP | WS_VISIBLE
-            ex_style = WS_EX_TOPMOST
+            ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW
             if click_through:
                 ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
             x, y, w, h = monitor.x, monitor.y, monitor.width, monitor.height
@@ -234,15 +356,14 @@ class Win32BorderlessPresenter:
         self.hwnd = self.user32.CreateWindowExW(
             ex_style, class_name, title, style, x, y, w, h, 0, 0, hinstance, 0
         )
-        if click_through and not windowed_preview:
+        if self._click_through:
             self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA)
-        # Hide this 3D overlay window from WGC / DXGI capture to prevent infinite mirror feedback
+        # Hide this 3D overlay window from WGC / DXGI capture to prevent mirror feedback
         try:
             self.user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
         except Exception:
             pass
 
-        # In non-click-through fullscreen mode, hide OS single 2D cursor so ZIMO M1 doesn't split it
         self._hid_cursor = False
         if not click_through and not windowed_preview:
             self.user32.ShowCursor(False)
@@ -255,7 +376,22 @@ class Win32BorderlessPresenter:
         self._rect = wintypes.RECT()
         self._pt = wintypes.POINT()
 
-    def get_cursor_norm(self) -> Optional[tuple[float, float]]:
+    def reassert_topmost(self) -> None:
+        """Keep overlay above taskbar / Start menu popups in single-screen click-through mode."""
+        if self.closed or not self._click_through:
+            return
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        try:
+            self.user32.SetWindowPos(
+                self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            )
+        except Exception:
+            pass
+
+    def get_cursor_norm(self) -> Optional[Tuple[float, float]]:
         """Return cursor position normalized to (0..1, 0..1) on the output monitor, or None."""
         if self.user32.GetCursorPos(ctypes.byref(self._pt)):
             m = self._monitor
@@ -264,6 +400,22 @@ class Win32BorderlessPresenter:
             if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
                 return (nx, ny)
         return None
+
+    def get_cursor_norm_in_rect(
+        self, capture_rect: Optional[Tuple[int, int, int, int]]
+    ) -> Optional[Tuple[float, float]]:
+        """Map physical OS cursor coordinates against the captured source window/monitor rect."""
+        if not self.user32.GetCursorPos(ctypes.byref(self._pt)):
+            return None
+        if capture_rect is not None:
+            rx, ry, rw, rh = capture_rect
+            if rw > 0 and rh > 0:
+                nx = (self._pt.x - rx) / rw
+                ny = (self._pt.y - ry) / rh
+                if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
+                    return (nx, ny)
+        # Fallback if cursor is currently resting on the output monitor
+        return self.get_cursor_norm()
 
     def poll_events(self) -> bool:
         """Process pending Win32 messages. Returns False if window should close."""
@@ -281,7 +433,6 @@ class Win32BorderlessPresenter:
         if self.closed:
             return
         src_h, src_w, _ = bgr_uint8.shape
-        # Win32 24-bit DIB requires each scanline to be 4-byte aligned
         stride = src_w * 3
         if stride % 4 != 0:
             pad = 4 - (stride % 4)
@@ -295,7 +446,7 @@ class Win32BorderlessPresenter:
         dst_h = max(1, self._rect.bottom - self._rect.top)
 
         self._bmi.biWidth = src_w
-        self._bmi.biHeight = -src_h  # negative height = top-down DIB (no vertical flip!)
+        self._bmi.biHeight = -src_h  # negative height = top-down DIB
 
         SRCCOPY = 0x00CC0020
         DIB_RGB_COLORS = 0
@@ -320,11 +471,7 @@ class Win32BorderlessPresenter:
 
 
 class MultiGlobalHotkeyListener:
-    """System-wide Windows multi-hotkey listener via Win32 RegisterHotKey.
-
-    Registers any set of `{action_name: hotkey_str}` globally so every user-bound
-    action works even when keyboard focus is inside a fullscreen game or browser.
-    """
+    """System-wide Windows multi-hotkey listener via Win32 RegisterHotKey."""
 
     WM_HOTKEY = 0x0312
     WM_QUIT = 0x0012
@@ -426,4 +573,3 @@ class GlobalHotkeyListener(MultiGlobalHotkeyListener):
             on_action=lambda _act: callback(),
             id_offset=hotkey_id,
         )
-

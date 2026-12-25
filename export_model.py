@@ -15,8 +15,10 @@ import os
 from pathlib import Path
 
 PRESETS = {
+    "desktop_hd": {"depth_h": 224, "depth_w": 392, "synth_h": 720, "synth_w": 1280, "planes": 13, "max_shift": 16},
     "zimo_m1": {"depth_h": 224, "depth_w": 392, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "fast": {"depth_h": 224, "depth_w": 364, "synth_h": 400, "synth_w": 640, "planes": 11, "max_shift": 10},
+    "aura": {"depth_h": 224, "depth_w": 392, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "fast": {"depth_h": 224, "depth_w": 392, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
     "balanced": {"depth_h": 224, "depth_w": 364, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
     "sharp": {"depth_h": 224, "depth_w": 364, "synth_h": 800, "synth_w": 1280, "planes": 13, "max_shift": 18},
 }
@@ -150,16 +152,39 @@ def main() -> None:
     parser.add_argument("--max-shift", type=int, default=None)
     parser.add_argument("--skip-depth", action="store_true", help="Skip exporting depth model")
     parser.add_argument("--skip-stereo", action="store_true", help="Skip exporting stereo model")
+    parser.add_argument(
+        "--bundle-installer-models",
+        action="store_true",
+        help="Export shared 224x392 Depth ONNX + all 4 stereo MPI presets (desktop_hd, zimo_m1, aura, fast) for single-EXE bundling",
+    )
     parser.add_argument("--precompile", action="store_true", help="Compile on AMD XDNA 2 NPU now")
     parser.add_argument("--config", type=Path, default=Path("vai_ep_config.json"))
     parser.add_argument("--config-cnn", type=Path, default=Path("vai_ep_config_cnn.json"))
     parser.add_argument("--cache-dir", type=Path, default=Path("npu_cache"))
     args = parser.parse_args()
 
+    if args.bundle_installer_models:
+        shared_depth = Path("models") / "da2_small_224x392.onnx"
+        if not shared_depth.exists():
+            export_depth_onnx(args.model_id, 224, 392, shared_depth)
+        for pname in ("desktop_hd", "zimo_m1", "aura", "fast"):
+            pr = PRESETS[pname]
+            sp = Path("models") / f"mpi_stereo_{pr['synth_w']}x{pr['synth_h']}_p{pr['planes']}.onnx"
+            export_stereo_onnx(
+                synth_h=pr["synth_h"],
+                synth_w=pr["synth_w"],
+                depth_h=224,
+                depth_w=392,
+                planes=pr["planes"],
+                max_shift=pr["max_shift"],
+                out_path=sp,
+            )
+        return
+
     p = PRESETS[args.preset]
     depth_h = args.depth_height or p["depth_h"]
     depth_w = args.depth_width or p["depth_w"]
-    synth_h = args.synth_h if hasattr(args, "synth_h") else (args.synth_height or p["synth_h"])
+    synth_h = args.synth_height or p["synth_h"]
     synth_w = args.synth_width or p["synth_w"]
     planes = args.planes or p["planes"]
     max_shift = args.max_shift or p["max_shift"]
@@ -167,7 +192,7 @@ def main() -> None:
     depth_path = Path("models") / f"da2_small_{depth_h}x{depth_w}.onnx"
     stereo_path = Path("models") / f"mpi_stereo_{synth_w}x{synth_h}_p{planes}.onnx"
 
-    if not args.skip_depth:
+    if not args.skip_depth and not depth_path.exists():
         export_depth_onnx(args.model_id, depth_h, depth_w, depth_path)
     if not args.skip_stereo:
         export_stereo_onnx(
