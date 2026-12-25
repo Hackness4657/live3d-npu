@@ -56,8 +56,9 @@ class Live3DParams:
     # Display / performance
     debug_depth: bool = False           # preview disparity map instead of 3D SBS
     show_osd: bool = True               # show compact live status HUD
+    stereo_cursor: bool = True          # draw dual-eye cursor on Left+Right halves (fixes ZIMO M1 double cursor)
     exit_hotkey_label: str = "Alt+G"    # displayed in OSD
-    output_mode: str = "full_sbs"       # "full_sbs" | "half_sbs" | "anaglyph"
+    output_mode: str = "half_sbs"       # "half_sbs" (ZIMO M1) | "full_sbs" (XREAL Aura) | "anaglyph"
     depth_stride: int = 1               # 1 = depth every frame; 2 = depth @ 30fps, synth @ 60fps
 
 
@@ -331,6 +332,7 @@ class PureNPULive3DEngine:
         self._out_lock = threading.Lock()
         self._pending_rgb: Optional[np.ndarray] = None
         self._latest_sbs_bgr: Optional[np.ndarray] = None
+        self._cursor_norm: Optional[tuple[float, float]] = None
         self._frame_idx = 0
 
         self.fps: float = 0.0
@@ -349,6 +351,10 @@ class PureNPULive3DEngine:
     def active_depth_strength(self) -> float:
         return self._temporal.active_depth_strength
 
+    def set_cursor_norm(self, norm_xy: Optional[tuple[float, float]]) -> None:
+        """Update normalized cursor position (0..1, 0..1) on the output monitor for stereo cursor."""
+        self._cursor_norm = norm_xy
+
     def submit_frame(self, rgb_uint8: np.ndarray) -> None:
         """Submit latest captured RGB frame (drops stale frames to keep latency minimal)."""
         with self._in_lock:
@@ -363,8 +369,46 @@ class PureNPULive3DEngine:
         self._running = False
         self._thread.join(timeout=2.0)
 
+    def _draw_stereo_cursor(self, bgr: np.ndarray) -> np.ndarray:
+        """Draw a synchronized dual-eye pointer at zero parallax so SBS displays fuse 1 crisp cursor."""
+        p = self.params
+        pos = self._cursor_norm
+        if not p.stereo_cursor or pos is None:
+            return bgr
+        nx, ny = pos
+        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            return bgr
+
+        h, w = bgr.shape[:2]
+        if p.output_mode in ("full_sbs", "half_sbs"):
+            half_w = w // 2
+            sx = 0.5 if p.output_mode == "half_sbs" else 1.0
+            cy = int(ny * h)
+            for base_x in (0, half_w):
+                cx = base_x + int(nx * half_w)
+                pts = np.array(
+                    [
+                        [cx, cy],
+                        [cx, cy + 16],
+                        [cx + int(round(4 * sx)), cy + 12],
+                        [cx + int(round(8 * sx)), cy + 19],
+                        [cx + int(round(10 * sx)), cy + 17],
+                        [cx + int(round(6 * sx)), cy + 11],
+                        [cx + int(round(12 * sx)), cy + 11],
+                    ],
+                    dtype=np.int32,
+                )
+                cv2.fillPoly(bgr, [pts], (255, 255, 255))
+                cv2.polylines(bgr, [pts], True, (0, 0, 0), 1, cv2.LINE_AA)
+        else:
+            cx, cy = int(nx * w), int(ny * h)
+            cv2.circle(bgr, (cx, cy), 5, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.circle(bgr, (cx, cy), 4, (255, 255, 255), -1, cv2.LINE_AA)
+        return bgr
+
     def _draw_osd(self, bgr: np.ndarray) -> np.ndarray:
-        """Draw a compact stereo-safe HUD at the top of each eye view when show_osd is on."""
+        """Draw stereo-safe cursor + compact HUD at the top of each eye view."""
+        bgr = self._draw_stereo_cursor(bgr)
         p = self.params
         if not p.show_osd:
             return bgr

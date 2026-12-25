@@ -242,10 +242,28 @@ class Win32BorderlessPresenter:
         except Exception:
             pass
 
+        # In non-click-through fullscreen mode, hide OS single 2D cursor so ZIMO M1 doesn't split it
+        self._hid_cursor = False
+        if not click_through and not windowed_preview:
+            self.user32.ShowCursor(False)
+            self._hid_cursor = True
+
+        self._monitor = monitor
         self.hdc = self.user32.GetDC(self.hwnd)
         self.gdi32.SetStretchBltMode(self.hdc, COLORONCOLOR)
         self._msg = wintypes.MSG()
         self._rect = wintypes.RECT()
+        self._pt = wintypes.POINT()
+
+    def get_cursor_norm(self) -> Optional[tuple[float, float]]:
+        """Return cursor position normalized to (0..1, 0..1) on the output monitor, or None."""
+        if self.user32.GetCursorPos(ctypes.byref(self._pt)):
+            m = self._monitor
+            nx = (self._pt.x - m.x) / max(1, m.width)
+            ny = (self._pt.y - m.y) / max(1, m.height)
+            if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
+                return (nx, ny)
+        return None
 
     def poll_events(self) -> bool:
         """Process pending Win32 messages. Returns False if window should close."""
@@ -294,6 +312,9 @@ class Win32BorderlessPresenter:
     def close(self) -> None:
         if not self.closed:
             self.closed = True
+            if getattr(self, "_hid_cursor", False):
+                self.user32.ShowCursor(True)
+                self._hid_cursor = False
             self.user32.ReleaseDC(self.hwnd, self.hdc)
             self.user32.DestroyWindow(self.hwnd)
 

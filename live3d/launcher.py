@@ -45,6 +45,7 @@ class RunConfig:
     capture_mode: str = "wgc"        # "wgc" | "dxgi"
     window_name: Optional[str] = None
     capture_monitor: int = 1         # 1-based monitor index
+    capture_cursor: bool = False     # enable when capturing a 2nd monitor (e.g. GPD Win 5 -> ZIMO M1)
     output_monitor: int = 1          # 1-based monitor index (ZIMO M1 or XREAL Aura)
     windowed_preview: bool = False
     click_through: bool = False      # optional experimental click-through overlay (default OFF for stability)
@@ -93,7 +94,7 @@ def run_live_session(
         window_name=cfg.window_name,
         monitor_index=cfg.capture_monitor,
         target_fps=cfg.target_fps,
-        cursor_capture=False,
+        cursor_capture=cfg.capture_cursor,
         draw_border=False,
     )
 
@@ -173,6 +174,7 @@ def run_live_session(
     try:
         while not local_stop.is_set() and presenter.poll_events():
             t0 = time.perf_counter()
+            engine.set_cursor_norm(presenter.get_cursor_norm())
             frame = cap.get_latest_frame()
             if frame is not None:
                 engine.submit_frame(frame)
@@ -376,7 +378,9 @@ def launch_gui(start_minimized: bool = False) -> None:
     mon_row.pack(fill="x", padx=8, pady=3)
     ttk.Label(mon_row, text="來源螢幕：").pack(side="left")
     cap_mon_var = tk.StringVar(value=_safe_mon(saved.get("capture_monitor", 1)))
-    ttk.Combobox(mon_row, textvariable=cap_mon_var, values=mon_labels, state="readonly", width=44).pack(side="left", padx=4)
+    ttk.Combobox(mon_row, textvariable=cap_mon_var, values=mon_labels, state="readonly", width=32).pack(side="left", padx=4)
+    cap_cursor_var = tk.BooleanVar(value=saved.get("capture_cursor", False))
+    ttk.Checkbutton(mon_row, text="擷取來源游標 (雙螢幕推薦)", variable=cap_cursor_var).pack(side="left", padx=4)
 
     # --- 2. Output Display (ZIMO M1 / XREAL Aura) ---
     f_out = ttk.LabelFrame(root, text="2. 輸出顯示設定 (ZIMO M1 Half-SBS / XREAL Aura Full-SBS)")
@@ -515,6 +519,7 @@ def launch_gui(start_minimized: bool = False) -> None:
                 "capture_mode": cap_mode_var.get(),
                 "window_name": window_var.get().strip(),
                 "capture_monitor": mon_labels.index(cap_mon_var.get()) + 1,
+                "capture_cursor": cap_cursor_var.get(),
                 "output_monitor": mon_labels.index(out_mon_var.get()) + 1,
                 "output_mode": out_mode_var.get(),
                 "click_through": click_through_var.get(),
@@ -563,6 +568,7 @@ def launch_gui(start_minimized: bool = False) -> None:
             capture_mode=cap_mode,
             window_name=win_name,
             capture_monitor=cap_mon_idx,
+            capture_cursor=cap_cursor_var.get(),
             output_monitor=out_mon_idx,
             windowed_preview=windowed_var.get(),
             click_through=click_through_var.get(),
