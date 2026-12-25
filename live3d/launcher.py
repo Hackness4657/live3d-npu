@@ -319,7 +319,15 @@ def _open_hotkey_dialog(parent, current_hotkeys: Dict[str, str], on_saved) -> No
 
 
 def launch_gui(start_minimized: bool = False) -> None:
-    """Launch native Windows Tkinter GUI with System Tray & customizable global hotkeys."""
+    """Launch modern CustomTkinter consumer GUI (falls back to classic Tkinter if unavailable)."""
+    try:
+        from live3d.gui_app import launch_modern_gui
+
+        launch_modern_gui(start_minimized=start_minimized)
+        return
+    except ImportError:
+        pass
+
     import tkinter as tk
     from tkinter import messagebox, ttk
 

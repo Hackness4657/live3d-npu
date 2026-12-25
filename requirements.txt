@@ -2,6 +2,7 @@
 # IMPORTANT: Do NOT install plain PyPI `onnxruntime` here, or it will overwrite
 # AMD's VitisAIExecutionProvider-enabled onnxruntime!
 
+customtkinter>=5.2.2
 windows-capture>=2.0.0
 dxcam>=0.0.5
 opencv-python>=4.9.0
@@ -9,7 +10,8 @@ numpy>=1.26.0
 pystray>=0.19.5
 pillow>=10.0.0
 
-# Needed once to export the Depth & Pure-NPU Stereo Synthesizer ONNX models:
+# Optional: needed for exporting models from Hugging Face or building the consumer .exe:
 # torch
 # transformers
 # onnx
+# pyinstaller>=6.10.0

@@ -1,0 +1,47 @@
+@echo off
+chcp 65001 >nul
+echo =====================================================================
+echo   Live 3D NPU — Consumer Windows .exe & Installer Builder
+echo =====================================================================
+echo.
+echo [建議] 請在 AMD Ryzen AI Software 1.9.0 的 Conda 終端機內執行本腳本，
+echo        以自動將 AMD XDNA 2 NPU (VitisAI EP / vaiml.dll) 完整封裝進 .exe！
+echo.
+
+echo [1/4] 產生品牌多解析度 Windows 圖示 (assets\app.ico)...
+python assets\generate_icon.py
+if errorlevel 1 (
+    echo [錯誤] 圖示產生失敗，請先執行 pip install -r requirements.txt
+    pause
+    exit /b 1
+)
+
+echo [2/4] 確認 PyInstaller 已安裝...
+python -m pip show pyinstaller >nul 2>&1
+if errorlevel 1 (
+    pip install pyinstaller
+)
+
+echo [3/4] 開始編譯消費者版 Live3D-NPU.exe ...
+python -m PyInstaller Live3D-NPU.spec --clean --noconfirm
+if errorlevel 1 (
+    echo [錯誤] PyInstaller 編譯失敗！
+    pause
+    exit /b 1
+)
+
+echo.
+echo [完成] 可執行檔已產出：dist\Live3D-NPU\Live3D-NPU.exe
+
+echo [4/4] 檢查 Inno Setup 以建立消費者安裝檔 (Live3D-NPU-Setup.exe)...
+set ISCC="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+if exist %ISCC% (
+    %ISCC% installer\Live3D-NPU.iss
+    echo [完成] Windows 安裝檔已產出：dist\installer\Live3D-NPU-Setup.exe
+) else (
+    echo [提示] 未偵測到 Inno Setup 6，略過製作 Setup.exe。
+    echo        您已可直接執行 dist\Live3D-NPU\Live3D-NPU.exe！
+)
+
+echo.
+pause

@@ -5,6 +5,11 @@ __pycache__/
 *.xmodel
 npu_cache/
 models/
+build/
+dist/
+settings.json
+assets/app.ico
+assets/app_icon.png
 .venv/
 venv/
 .vscode/

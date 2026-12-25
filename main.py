@@ -17,12 +17,13 @@ from pathlib import Path
 from live3d.hotkeys import merge_hotkeys
 from live3d.launcher import RunConfig, launch_gui, run_live_session
 from live3d.npu_pipeline import Live3DParams
+from live3d.runtime_paths import get_data_path, register_ryzen_ai_dll_dirs
 from live3d.win32_system import load_settings
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Live 2D-to-3D for XREAL Aura — 100% AMD XDNA 2 NPU (Zero GPU Compute)"
+        description="Live 2D-to-3D — 100% AMD XDNA 2 NPU (Zero GPU Compute)"
     )
     p.add_argument("--cli", action="store_true", help="Run headless CLI mode instead of GUI")
     p.add_argument("--minimized", action="store_true", help="Start GUI minimized in Windows System Tray")
@@ -64,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    register_ryzen_ai_dll_dirs()
     parser = build_parser()
     args = parser.parse_args()
 
@@ -80,8 +82,8 @@ def main() -> None:
         windowed_preview=args.windowed,
         click_through=args.click_through,
         backend=args.backend,
-        depth_model=args.depth_model,
-        stereo_model=args.stereo_model,
+        depth_model=get_data_path(str(args.depth_model)),
+        stereo_model=get_data_path(str(args.stereo_model)),
         target_fps=args.fps,
         params=Live3DParams(
             auto_depth=not args.no_auto_depth,

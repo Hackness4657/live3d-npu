@@ -7,13 +7,18 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from live3d.runtime_paths import get_app_data_dir, is_frozen
+
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APP_NAME = "Live3DAuraNPU"
-DEFAULT_SETTINGS_PATH = Path("settings.json")
+
+
+def get_settings_path() -> Path:
+    return get_app_data_dir() / "settings.json"
 
 
 def is_startup_enabled() -> bool:
-    """Return True if Live 3D Aura is registered in HKCU Run."""
+    """Return True if Live 3D NPU is registered in HKCU Run."""
     if sys.platform != "win32":
         return False
     import winreg
@@ -31,8 +36,8 @@ def is_startup_enabled() -> bool:
 def set_startup_enabled(enable: bool, main_script: Optional[Path] = None) -> bool:
     """Enable or disable auto-start with Windows (HKCU Run, no admin rights required).
 
-    Uses `pythonw.exe` when available alongside `sys.executable` so booting Windows
-    launches silently into the system tray without flashing a console window.
+    When running as a packaged `.exe`, registers `"Live3D-NPU.exe" --minimized`.
+    When running from Python source, uses `pythonw.exe` to avoid flashing a console window.
     """
     if sys.platform != "win32":
         return False
@@ -43,11 +48,16 @@ def set_startup_enabled(enable: bool, main_script: Optional[Path] = None) -> boo
             winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE
         ) as key:
             if enable:
-                script = (main_script or (Path(__file__).resolve().parent.parent / "main.py")).resolve()
-                exe = Path(sys.executable)
-                pythonw = exe.with_name("pythonw.exe")
-                launcher_exe = pythonw if pythonw.exists() else exe
-                cmd = f'"{launcher_exe}" "{script}" --minimized'
+                exe = Path(sys.executable).resolve()
+                if is_frozen():
+                    cmd = f'"{exe}" --minimized'
+                else:
+                    script = (
+                        main_script or (Path(__file__).resolve().parent.parent / "main.py")
+                    ).resolve()
+                    pythonw = exe.with_name("pythonw.exe")
+                    launcher_exe = pythonw if pythonw.exists() else exe
+                    cmd = f'"{launcher_exe}" "{script}" --minimized'
                 winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:
@@ -60,22 +70,25 @@ def set_startup_enabled(enable: bool, main_script: Optional[Path] = None) -> boo
         return False
 
 
-def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> Dict[str, Any]:
+def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
     """Load persisted user settings from JSON."""
-    if not path.exists():
+    target = path or get_settings_path()
+    if not target.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(target.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
 
-def save_settings(data: Dict[str, Any], path: Path = DEFAULT_SETTINGS_PATH) -> None:
+def save_settings(data: Dict[str, Any], path: Optional[Path] = None) -> None:
     """Save user settings to JSON."""
+    target = path or get_settings_path()
     try:
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:
-        print(f"[Settings] Could not save {path}: {exc}")
+        print(f"[Settings] Could not save {target}: {exc}")
 
 
 def _create_tray_icon_image(active: bool = False):

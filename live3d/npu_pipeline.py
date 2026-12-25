@@ -284,27 +284,38 @@ class PureNPULive3DEngine:
         depth_model: Path,
         stereo_model: Path,
         backend: str = "npu",
-        config_depth: Path = Path("vai_ep_config.json"),
-        config_stereo: Path = Path("vai_ep_config_cnn.json"),
-        cache_dir: Path = Path("npu_cache"),
+        config_depth: Optional[Path] = None,
+        config_stereo: Optional[Path] = None,
+        cache_dir: Optional[Path] = None,
         params: Optional[Live3DParams] = None,
     ) -> None:
+        from live3d.runtime_paths import (
+            get_app_data_dir,
+            get_resource_path,
+            register_ryzen_ai_dll_dirs,
+        )
+
+        register_ryzen_ai_dll_dirs()
+        cfg_depth = config_depth or get_resource_path("vai_ep_config.json")
+        cfg_stereo = config_stereo or get_resource_path("vai_ep_config_cnn.json")
+        cache = cache_dir or (get_app_data_dir() / "npu_cache")
+
         self.params = params or Live3DParams()
         self.backend = backend
 
         self.depth_sess = _build_ort_session(
             depth_model,
             backend=backend,
-            config_path=config_depth,
-            cache_dir=cache_dir,
+            config_path=cfg_depth,
+            cache_dir=cache,
             cache_key=f"{depth_model.stem}_bf16",
             enable_report=True,
         )
         self.stereo_sess = _build_ort_session(
             stereo_model,
             backend=backend,
-            config_path=config_stereo if config_stereo.exists() else config_depth,
-            cache_dir=cache_dir,
+            config_path=cfg_stereo if cfg_stereo.exists() else cfg_depth,
+            cache_dir=cache,
             cache_key=f"{stereo_model.stem}_bf16",
             enable_report=True,
         )

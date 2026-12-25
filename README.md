@@ -121,7 +121,32 @@ python main.py --cli --window "YouTube" --output-monitor 1 --output-mode half_sb
 
 ---
 
+## 編譯成消費者級 Windows `.exe` 與安裝程式（`Live3D-NPU-Setup.exe`）
+
+本專案已整合 **現代化深色 GUI（CustomTkinter）**、**品牌多解析度 `.ico` 圖示**、**`%LOCALAPPDATA%\Live3D-NPU` 使用者資料隔離**、**PyInstaller 封裝設定** 與 **Inno Setup 安裝精靈**。
+
+### 方式 1：本地一鍵封裝「內含 AMD XDNA 2 NPU 完整版 `.exe`」（推薦）
+由於 AMD 官方 `VitisAIExecutionProvider` 與 `vaiml.dll` 屬於 Ryzen AI Software 授權套件，直接在你的 **GPD Win 5（Ryzen AI 1.9.0 Conda 終端機）** 執行即可將 NPU 驅動 DLL 與模型一併封裝成獨立免環境 `.exe`：
+
+```powershell
+# 1. （選用）先匯出模型，讓打包腳本順便內建進 .exe
+python export_model.py --preset zimo_m1 --precompile
+
+# 2. 雙擊或執行一鍵打包腳本
+.\build_windows_exe.bat
+```
+完成後會自動產出：
+- **免安裝版**：`dist\Live3D-NPU\Live3D-NPU.exe`（無黑窗、系統匣常駐）
+- **消費者安裝檔**（若本機裝有 Inno Setup 6）：`dist\installer\Live3D-NPU-Setup.exe`（免管理員權限安裝、開始選單捷徑、安裝時可勾選開機自動啟動至系統匣）
+
+### 方式 2：從 GitHub Actions 直接下載自動編譯好的 `.exe`
+每次推送至 GitHub 時，[Build Windows Consumer EXE & Installer](.github/workflows/build-windows-exe.yml) 會自動在 `windows-latest` 雲端編譯並於 **Actions → Artifacts** 提供下載：
+- `Live3D-NPU-Portable-Win64.zip`（免安裝可攜版）
+- `Live3D-NPU-Setup-Win64`（`Live3D-NPU-Setup.exe` 標準 Windows 安裝檔）
+
+---
+
 ## 效能調校建議（AI Max+ 395）
 
-- 若想追求最高幀率：改用 `python export_model.py --preset fast --precompile`（單眼 `640×400`），或在 GUI 勾選 **「隔幀深度（`--depth-stride 2`）」**（30fps NPU 深度 + 60fps NPU 立體合成）。
+- 若想追求最高幀率：改用 `python export_model.py --preset fast --precompile`（單眼 `640×400`），或在 GUI「系統與 NPU 模型」開啟 **「隔幀深度（極速）」**（30fps NPU 深度 + 60fps NPU 立體合成）。
 - 若觀看 Netflix / Disney+ 等受 DRM 保護的串流網站出現黑畫面：在瀏覽器設定中關閉「硬體加速」即可正常透過 WGC 擷取。
