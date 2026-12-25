@@ -1,0 +1,15 @@
+# Install inside your AMD Ryzen AI Software 1.9.0 Conda environment on Windows 11.
+# IMPORTANT: Do NOT install plain PyPI `onnxruntime` here, or it will overwrite
+# AMD's VitisAIExecutionProvider-enabled onnxruntime!
+
+windows-capture>=2.0.0
+dxcam>=0.0.5
+opencv-python>=4.9.0
+numpy>=1.26.0
+pystray>=0.19.5
+pillow>=10.0.0
+
+# Needed once to export the Depth & Pure-NPU Stereo Synthesizer ONNX models:
+# torch
+# transformers
+# onnx

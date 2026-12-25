@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.onnx
+*.bin
+*.xmodel
+npu_cache/
+models/
+.venv/
+venv/
+.vscode/
+.DS_Store
+Thumbs.db
