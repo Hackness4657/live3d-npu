@@ -24,11 +24,19 @@ jobs:
       - name: Export All Bundled Pure-NPU ONNX Models (Isolated Export Venv)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           python -m venv .venv_export
           .\.venv_export\Scripts\python -m pip install --upgrade pip
           .\.venv_export\Scripts\pip install --index-url https://download.pytorch.org/whl/cpu torch
-          .\.venv_export\Scripts\pip install transformers onnx numpy
-          .\.venv_export\Scripts\python export_model.py --bundle-installer-models
+          .\.venv_export\Scripts\pip install transformers onnx onnxscript safetensors pillow numpy
+          $out = .\.venv_export\Scripts\python export_model.py --bundle-installer-models 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $tail = ($out | Select-Object -Last 12) -join " | "
+            Write-Output "::error title=ONNX Export Failed::$tail"
+            exit $code
+          }
           Get-ChildItem models\*.onnx | Format-Table Name, Length -AutoSize
 
       - name: Install Dual-Vendor NPU Runtime (AMD Windows ML + Intel OpenVINO) & PyInstaller
@@ -64,9 +72,12 @@ jobs:
           $logOut = "$env:TEMP\selftest_out.txt"
           $logErr = "$env:TEMP\selftest_err.txt"
           $p = Start-Process -FilePath "dist\Live3D-NPU\Live3D-NPU.exe" -ArgumentList "--self-test" -RedirectStandardOutput $logOut -RedirectStandardError $logErr -Wait -PassThru
-          if (Test-Path $logOut) { Get-Content $logOut }
-          if (Test-Path $logErr) { Get-Content $logErr }
+          $combined = @()
+          if (Test-Path $logOut) { $o = Get-Content $logOut; $o | ForEach-Object { Write-Host $_ }; $combined += $o }
+          if (Test-Path $logErr) { $e = Get-Content $logErr; $e | ForEach-Object { Write-Host $_ }; $combined += $e }
           if ($p.ExitCode -ne 0) {
+            $tail = ($combined | Select-Object -Last 10) -join " | "
+            Write-Output "::error title=SelfTest Failed ($($p.ExitCode))::$tail"
             throw "Frozen Live3D-NPU.exe --self-test failed with exit code $($p.ExitCode)"
           }
 

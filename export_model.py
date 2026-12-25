@@ -24,6 +24,24 @@ PRESETS = {
 }
 
 
+def _torch_onnx_export_static(model, args, out_path: Path, input_names: list[str], output_names: list[str]) -> None:
+    """Export a single self-contained static Opset-17 ONNX file across PyTorch 2.x - 2.10+."""
+    import inspect
+    import torch
+
+    export_kwargs = {
+        "opset_version": 17,
+        "input_names": input_names,
+        "output_names": output_names,
+        "do_constant_folding": True,
+    }
+    sig_params = inspect.signature(torch.onnx.export).parameters
+    if "dynamo" in sig_params:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(model, args, str(out_path), **export_kwargs)
+
+
 def export_depth_onnx(model_id: str, height: int, width: int, out_path: Path) -> None:
     if height % 14 != 0 or width % 14 != 0:
         raise ValueError(
@@ -49,14 +67,12 @@ def export_depth_onnx(model_id: str, height: int, width: int, out_path: Path) ->
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"[Export:Depth] Exporting static {height}x{width} ONNX (opset 17) -> {out_path}")
-    torch.onnx.export(
+    _torch_onnx_export_static(
         DepthWrapper(model),
         dummy,
-        str(out_path),
-        opset_version=17,
+        out_path,
         input_names=["pixel_values"],
         output_names=["disparity"],
-        do_constant_folding=True,
     )
     print(f"[Export:Depth] Done: {out_path}")
 
@@ -88,14 +104,12 @@ def export_stereo_onnx(
         f"[Export:StereoNPU] Exporting static {synth_w}x{synth_h} per-eye "
         f"({planes} MPI planes, ±{max_shift}px, opset 17) -> {out_path}"
     )
-    torch.onnx.export(
+    _torch_onnx_export_static(
         model,
         (dummy_rgb, dummy_disp),
-        str(out_path),
-        opset_version=17,
+        out_path,
         input_names=["rgb", "disp_lo"],
         output_names=["sbs_rgb"],
-        do_constant_folding=True,
     )
     print(f"[Export:StereoNPU] Done: {out_path}")
 
