@@ -395,7 +395,6 @@ class Live3DConsumerApp(ctk.CTk):
         self._tabs: Dict[str, ctk.CTkScrollableFrame] = {}
         for key in ("home", "tuning", "hotkeys", "system"):
             frame = ctk.CTkScrollableFrame(self.content, fg_color="transparent")
-            frame.grid(row=0, column=0, sticky="nsew")
             frame.grid_columnconfigure(0, weight=1)
             self._tabs[key] = frame
 
@@ -421,9 +420,10 @@ class Live3DConsumerApp(ctk.CTk):
         self._refresh_hotkey_buttons()
         for k, frame in self._tabs.items():
             if k == name:
-                frame.tkraise()
+                frame.grid(row=0, column=0, sticky="nsew")
                 self._nav_buttons[k].configure(fg_color=BG_CARD, text_color="#FFFFFF")
             else:
+                frame.grid_remove()
                 self._nav_buttons[k].configure(fg_color="transparent", text_color=TEXT_MUTED)
         if name == "system":
             self._refresh_model_status()
@@ -986,9 +986,6 @@ class Live3DConsumerApp(ctk.CTk):
             command=self._sync_live_params,
         ).pack(anchor="w", padx=16, pady=(6, 8))
 
-        self.depth_status_lbl = ctk.CTkLabel(c_npu, text="", font=(font_name, 11, "bold"))
-        self.stereo_status_lbl = ctk.CTkLabel(c_npu, text="", font=(font_name, 11, "bold"))
-
         d_row = ctk.CTkFrame(c_npu, fg_color="transparent")
         d_row.pack(fill="x", padx=16, pady=2)
         ctk.CTkLabel(d_row, text=tr("lbl_depth_model"), width=92, anchor="w", font=(font_name, 12)).pack(
@@ -997,7 +994,8 @@ class Live3DConsumerApp(ctk.CTk):
         ctk.CTkEntry(d_row, textvariable=self.depth_model_var, font=(font_name, 11)).pack(
             side="left", fill="x", expand=True, padx=6
         )
-        self.depth_status_lbl.pack(in_=d_row, side="right")
+        self.depth_status_lbl = ctk.CTkLabel(d_row, text="", font=(font_name, 11, "bold"))
+        self.depth_status_lbl.pack(side="right", padx=(4, 0))
 
         s_row = ctk.CTkFrame(c_npu, fg_color="transparent")
         s_row.pack(fill="x", padx=16, pady=(2, 12))
@@ -1007,14 +1005,15 @@ class Live3DConsumerApp(ctk.CTk):
         ctk.CTkEntry(s_row, textvariable=self.stereo_model_var, font=(font_name, 11)).pack(
             side="left", fill="x", expand=True, padx=6
         )
-        self.stereo_status_lbl.pack(in_=s_row, side="right")
+        self.stereo_status_lbl = ctk.CTkLabel(s_row, text="", font=(font_name, 11, "bold"))
+        self.stereo_status_lbl.pack(side="right", padx=(4, 0))
 
         # 3. Live Dual-Vendor NPU Hardware Diagnostics & 1-Click Benchmark
         c_diag = self._card(parent, tr("card_npu_diag"), font_name)
 
         self.diag_box = ctk.CTkTextbox(
             c_diag,
-            height=138,
+            height=155,
             corner_radius=10,
             fg_color=BG_SUBCARD,
             text_color="#E2E8F0",
@@ -1034,50 +1033,53 @@ class Live3DConsumerApp(ctk.CTk):
         )
         self.bench_lbl.pack(fill="x", padx=16, pady=(0, 6))
 
-        act_row = ctk.CTkFrame(c_diag, fg_color="transparent")
-        act_row.pack(fill="x", padx=16, pady=(2, 12))
+        act_row1 = ctk.CTkFrame(c_diag, fg_color="transparent")
+        act_row1.pack(fill="x", padx=16, pady=(2, 6))
 
         self.btn_warmup = ctk.CTkButton(
-            act_row,
+            act_row1,
             text=tr("btn_warmup_benchmark"),
-            height=34,
+            height=36,
             font=(font_name, 12, "bold"),
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             command=self._run_npu_benchmark_async,
         )
-        self.btn_warmup.pack(side="left", padx=(0, 6))
+        self.btn_warmup.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         self.btn_enable_npu = ctk.CTkButton(
-            act_row,
+            act_row1,
             text=tr("btn_enable_winml"),
-            height=34,
-            font=(font_name, 12),
+            height=36,
+            font=(font_name, 12, "bold"),
             fg_color="#334155",
             hover_color="#475569",
             command=self._enable_windows_npu_async,
         )
-        self.btn_enable_npu.pack(side="left", padx=4)
+        self.btn_enable_npu.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        act_row2 = ctk.CTkFrame(c_diag, fg_color="transparent")
+        act_row2.pack(fill="x", padx=16, pady=(0, 12))
 
         ctk.CTkButton(
-            act_row,
+            act_row2,
             text=tr("btn_refresh_diag"),
-            height=34,
+            height=32,
             font=(font_name, 11),
             fg_color="#334155",
             hover_color="#475569",
             command=self._refresh_npu_diagnostics_async,
-        ).pack(side="left", padx=4)
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         ctk.CTkButton(
-            act_row,
+            act_row2,
             text=tr("btn_open_data_dir"),
-            height=34,
+            height=32,
             font=(font_name, 11),
             fg_color="#334155",
             hover_color="#475569",
             command=self._open_data_folder,
-        ).pack(side="right")
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
 
         self._refresh_model_status()
 

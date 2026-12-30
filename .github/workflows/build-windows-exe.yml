@@ -46,18 +46,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           if ($LASTEXITCODE -ne 0) { throw "Failed to install requirements.txt" }
-          pip install openvino pyinstaller
-          if ($LASTEXITCODE -ne 0) { throw "Failed to install openvino / pyinstaller" }
+          pip install onnxruntime openvino pyinstaller
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install onnxruntime / openvino / pyinstaller" }
 
-          # Try installing Windows ML 2.0 ORT + WinAppSDK projections for dynamic AMD VitisAI & Intel OpenVINO Catalog EPs
-          pip install --extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ORT-Nightly/pypi/simple `
-            onnxruntime-windowsml `
-            "wasdk-Microsoft.Windows.AI.MachineLearning[all]==2.3.0" `
-            "wasdk-Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap[all]==2.3.0"
+          # Always install official Windows ML / Windows App SDK Python bindings from PyPI
+          pip install "wasdk-Microsoft.Windows.AI.MachineLearning[all]==2.3.0" "wasdk-Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap[all]==2.3.0"
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "Falling back to standard onnxruntime package..."
-            pip install onnxruntime
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install onnxruntime" }
+            Write-Host "Retrying latest wasdk packages without pinned version..."
+            pip install "wasdk-Microsoft.Windows.AI.MachineLearning[all]" "wasdk-Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap[all]"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Windows ML wasdk bindings" }
           }
 
       - name: Generate Branded Multi-Res Windows Icon (.ico)
@@ -132,39 +129,36 @@ jobs:
           name: Live3D-NPU-Portable-Win64
           path: dist/Live3D-NPU-Portable-Win64.zip
 
-      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.0.0)
+      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.0.1)
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $tag = "v2.0.0"
+          $tag = "v2.0.1"
           $notes = @'
-          ## Live 3D NPU v2.0.0 — Pure AMD XDNA & Intel AI Boost NPU Spatial 3D Desktop for Windows 11
+          ## Live 3D NPU v2.0.1 — AMD XDNA 2 WinML Hotfix & GUI Polish
 
-          ### 🚀 Single-EXE Consumer Installer (`Live3D-NPU-Setup.exe`)
-          Download **`Live3D-NPU-Setup.exe`**, double-click to install (no Administrator / UAC prompt required; all 5 ONNX models + Intel OpenVINO NPU + Windows ML 2.0 NPU support pre-bundled offline!), and press **`Alt + G`** anytime to experience Windows in 3D!
+          ### 🔧 Fixed in v2.0.1
+          - **Fixed AMD Ryzen AI XDNA 2 `VitisAIExecutionProvider not active` on Windows 11**:
+            - Added instant direct discovery of Windows 11's installed WinML AMD NPU AppX package (`onnxruntime_vitisai_ep.dll`), plus Ryzen AI 1.8/1.9 local deployment & bundled Windows ML 2.0 (`wasdk` / `winui3`) `ExecutionProviderCatalog` auto-download.
+            - Fixed `onnxruntime_providers_shared.dll` search path resolution (`WinError 1114` prevention) and added `Runtime.disable_residency_controller=false` safety guard for VitisAI EP 2.x.
+            - Added explicit `enable_f32_to_bf16_conversion: true` and CPU boundary fallback device for rock-solid BF16 compilation on AMD Ryzen AI Max+ 395.
+          - **Fixed CustomTkinter Scrollable Tab Switching & Model Status Badges**:
+            - Fixed bug where Tab 4 (`System & NPU`) visually overlapped Tab 1 (`Spatial Desktop`) on launch.
+            - Fixed hidden right-side model status badges (`Bundled ONNX Ready` / `NPU Cached`) and reorganized NPU diagnostic buttons into 2 crisp full-width rows.
 
-          ### ✨ Highlights in v2.0
-          - **Universal Dual-Vendor 100% Pure-NPU Engine (0% GPU Compute)**:
-            - **AMD Ryzen AI NPU** (XDNA / XDNA 2 — e.g. Ryzen AI Max+ 395 50 TOPS, Ryzen AI 300, 7040/8040) via VitisAI BF16 & Windows ML 2.0.
-            - **Intel Core Ultra NPU** (Intel® AI Boost — Series 1 Meteor Lake, Series 2 Lunar Lake / Arrow Lake, Series 3 Panther Lake) via bundled OpenVINO™ NPU FP16 runtime + persistent Level-Zero disk blob cache.
-          - **"Windows is Meant to Be Used in 3D"**:
-            - **Full Spatial 3D Desktop (`wgc_monitor`)** & **Auto-Follow Active Window (`wgc_active`)** across `Alt+Tab`.
-            - **Desktop UI & Text Clarity Guard**: keeps browser, File Explorer, and IDE text razor-sharp and straight without wavy distortion.
-            - **120Hz Depth-Snapped 3D Spatial Cursor**: floats on the 3D surface under your pointer and prevents split 2D cursors on ZONDISION ZIMO M1 (Half-SBS) & XREAL Aura (Full-SBS).
-            - **3 Instant Scene Profiles** (`Alt+P`): Windows 3D Desktop / Cinema & Anime / Gaming Low-Latency.
-          - **7-Language Live UI & Multi-Language Installer**: Auto OS Detection + 繁體中文, English, 日本語, 한국어, 简体中文, Español, Deutsch (zero-restart instant switching + TrueType Unicode 3D Toast HUD).
-          - **All 17 Global Hotkeys Customizable** (`Alt+G` Start/Exit default; `ESC` never exits 3D) + System Tray + 1-Click NPU Benchmark & Cache Warmup.
+          ### 🚀 Install
+          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (no admin required), and press **`Alt + G`**!
           '@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" --clobber
-            gh release edit $tag --title "Live 3D NPU v2.0.0 — Pure AMD & Intel NPU Spatial 3D Windows Installer" --notes $notes
+            gh release edit $tag --title "Live 3D NPU v2.0.1 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" --notes $notes
           } else {
             gh release create $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" `
               --target "${{ github.sha }}" `
-              --title "Live 3D NPU v2.0.0 — Pure AMD & Intel NPU Spatial 3D Windows Installer" `
+              --title "Live 3D NPU v2.0.1 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" `
               --notes $notes
           }

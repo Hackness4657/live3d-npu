@@ -50,7 +50,7 @@ if icon_path.exists():
 # - onnxruntime: ORT / Windows ML 2.0 EP APIs
 # - openvino: Intel AI Boost NPU plugin DLLs (`openvino/libs/*npu*`, `plugins.xml`, ONNX frontend)
 # - winui3: Windows App SDK / Windows ML 2.0 ExecutionProviderCatalog projections (if installed)
-for pkg in ("customtkinter", "windows_capture", "onnxruntime", "openvino", "winui3"):
+for pkg in ("customtkinter", "windows_capture", "onnxruntime", "openvino", "winui3", "winrt"):
     try:
         d, b, h = collect_all(pkg)
         datas += d

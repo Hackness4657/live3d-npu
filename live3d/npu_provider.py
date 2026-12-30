@@ -237,6 +237,77 @@ def run_winml_ep_probe_cli() -> int:
     return 0
 
 
+_LAST_WINML_PROBE_ERR: str = ""
+_ADDED_DLL_DIRS: set[str] = set()
+_DLL_DIR_HANDLES: List[Any] = []
+
+
+def _ensure_dll_search_path(directory: Path) -> None:
+    """Add `directory` to both Windows DLL search list and PATH (prevents WinError 1114)."""
+    if sys.platform != "win32" or not directory.exists():
+        return
+    resolved = str(directory.resolve())
+    if resolved in _ADDED_DLL_DIRS:
+        return
+    _ADDED_DLL_DIRS.add(resolved)
+    if hasattr(os, "add_dll_directory"):
+        try:
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
+        except OSError:
+            pass
+    cur_path = os.environ.get("PATH", "")
+    if resolved.lower() not in cur_path.lower():
+        os.environ["PATH"] = f"{resolved};{cur_path}" if cur_path else resolved
+
+
+def _register_ort_ep_library(ort, ep_name: str, lib_path: str, source_label: str) -> Tuple[bool, str]:
+    """Safely register an external ONNX Runtime Plugin EP DLL (resolving transitive DLL deps)."""
+    # Protect against VitisAI EP 2.1000.81.0 residency controller crash (WindowsAppSDK#7027)
+    os.environ.setdefault("Runtime.disable_residency_controller", "false")
+
+    dll = Path(lib_path)
+    if not dll.exists():
+        return False, f"DLL missing: {lib_path}"
+
+    # Ensure onnxruntime_providers_shared.dll (inside onnxruntime/capi) and EP folder DLLs resolve
+    ort_file = getattr(ort, "__file__", None)
+    if ort_file:
+        _ensure_dll_search_path(Path(ort_file).resolve().parent / "capi")
+    _ensure_dll_search_path(dll.parent)
+    if dll.parent.name.lower() == "executionprovider":
+        _ensure_dll_search_path(dll.parent.parent)
+
+    # Check if already present in ORT EP devices
+    get_ep_devs = getattr(ort, "get_ep_devices", None)
+    if callable(get_ep_devs):
+        try:
+            if any(getattr(d, "ep_name", "") == ep_name for d in get_ep_devs()):
+                _REGISTERED_LIBS[ep_name] = str(dll)
+                _REGISTRATION_SOURCES[ep_name] = source_label
+                return True, source_label
+        except Exception:
+            pass
+
+    reg_fn = getattr(ort, "register_execution_provider_library", None)
+    if not callable(reg_fn):
+        return False, f"ONNX Runtime {getattr(ort, '__version__', '?')} lacks register_execution_provider_library"
+
+    try:
+        reg_fn(ep_name, str(dll))
+        _REGISTERED_LIBS[ep_name] = str(dll)
+        _REGISTRATION_SOURCES[ep_name] = source_label
+        print(f"[NPU] Registered {ep_name} <- {source_label} ({dll})")
+        return True, source_label
+    except Exception as exc:
+        msg = str(exc)
+        if "already registered" in msg.lower():
+            _REGISTERED_LIBS[ep_name] = str(dll)
+            _REGISTRATION_SOURCES[ep_name] = source_label
+            return True, source_label
+        print(f"[NPU] Failed registering {ep_name} from {dll}: {exc}")
+        return False, f"{dll.name}: {exc}"
+
+
 def _discover_ryzen_ai_install_dirs() -> List[Path]:
     dirs: List[Path] = []
     env_path = os.environ.get("RYZEN_AI_INSTALLATION_PATH")
@@ -253,7 +324,62 @@ def _discover_ryzen_ai_install_dirs() -> List[Path]:
     return dirs
 
 
+def _discover_windows_appx_ep_dlls(vendor: str) -> List[Tuple[Path, str]]:
+    """Locate pre-installed Windows 11 Update / WinML AppX NPU EP DLLs directly via Get-AppxPackage.
+
+    Works instantaneously on Windows 11 24H2/25H2 Copilot+ / Ryzen AI PCs even without
+    requiring the WindowsAppSDK bootstrapper runtime to be loaded first!
+    """
+    if sys.platform != "win32":
+        return []
+
+    if vendor == "amd":
+        pattern = "WinML\\.AMD\\.NPU|AMD\\.VitisAI|VitisAI"
+        dll_names = ("onnxruntime_vitisai_ep.dll", "onnxruntime_providers_vitisai.dll")
+    else:
+        pattern = "WinML\\.Intel|OpenVINO"
+        dll_names = ("onnxruntime_openvino_ep.dll", "onnxruntime_providers_openvino.dll")
+
+    ps_cmd = (
+        f"Get-AppxPackage | Where-Object {{ $_.Name -match '{pattern}' }} | "
+        "Sort-Object Version -Descending | "
+        "Select-Object Name, Version, InstallLocation | ConvertTo-Json -Compress"
+    )
+    found: List[Tuple[Path, str]] = []
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            creationflags=creationflags,
+        )
+        out = proc.stdout.strip()
+        if not out:
+            return []
+        parsed = json.loads(out)
+        pkgs = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        for pkg in pkgs:
+            loc = pkg.get("InstallLocation")
+            if not loc:
+                continue
+            base = Path(loc)
+            pkg_label = f"Windows 11 AppX ({pkg.get('Name', 'WinML')} {pkg.get('Version', '')})".strip()
+            for sub in (base / "ExecutionProvider", base / "bin", base):
+                if not sub.exists():
+                    continue
+                for dname in dll_names:
+                    cand = sub / dname
+                    if cand.exists():
+                        found.append((cand, pkg_label))
+    except Exception as exc:
+        print(f"[NPU:AppX] Scan note ({vendor}): {exc}")
+    return found
+
+
 def _probe_winml_catalog(show_ui: bool = False, timeout_sec: float = 120.0) -> Dict[str, str]:
+    global _LAST_WINML_PROBE_ERR
     if sys.platform != "win32":
         return {}
 
@@ -276,6 +402,10 @@ def _probe_winml_catalog(show_ui: bool = False, timeout_sec: float = 120.0) -> D
             timeout=timeout_sec,
             creationflags=creationflags,
         )
+        err_txt = (proc.stderr or "").strip()
+        if err_txt:
+            _LAST_WINML_PROBE_ERR = err_txt.splitlines()[-1]
+            print(f"[NPU:WinML] Probe stderr: {_LAST_WINML_PROBE_ERR}")
         for line in reversed(proc.stdout.splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
@@ -283,20 +413,21 @@ def _probe_winml_catalog(show_ui: bool = False, timeout_sec: float = 120.0) -> D
                 if isinstance(data, dict):
                     return {str(k): str(v) for k, v in data.items() if v}
     except Exception as exc:
+        _LAST_WINML_PROBE_ERR = str(exc)
         print(f"[NPU:WinML] Probe skipped: {exc}")
     return {}
 
 
 def ensure_vitisai_provider_registered(show_ui: bool = False) -> Tuple[bool, str]:
-    """Ensure AMD `VitisAIExecutionProvider` is registered in ONNX Runtime."""
+    """Ensure AMD `VitisAIExecutionProvider` is registered in ONNX Runtime via 4 cascading paths."""
     from live3d.runtime_paths import get_bundle_dir, register_npu_dll_dirs
 
     register_npu_dll_dirs()
     import onnxruntime as ort
 
-    avail = ort.get_available_providers()
-    if "VitisAIExecutionProvider" in avail:
-        src = "Bundled VitisAIExecutionProvider (Ryzen AI 1.9)"
+    # 1. Native / Conda VitisAIExecutionProvider
+    if "VitisAIExecutionProvider" in ort.get_available_providers():
+        src = "Bundled VitisAIExecutionProvider (Ryzen AI)"
         _REGISTRATION_SOURCES["VitisAIExecutionProvider"] = src
         return True, src
 
@@ -307,50 +438,60 @@ def ensure_vitisai_provider_registered(show_ui: bool = False) -> Tuple[bool, str
     if sys.platform != "win32":
         return False, "Non-Windows platform"
 
-    reg_fn = getattr(ort, "register_execution_provider_library", None)
+    errors: List[str] = []
 
-    if callable(reg_fn):
-        winml_eps = _probe_winml_catalog(show_ui=show_ui)
-        for ep_name, lib_path in winml_eps.items():
-            if lib_path and os.path.exists(lib_path) and ep_name not in _REGISTERED_LIBS:
-                try:
-                    if hasattr(os, "add_dll_directory"):
-                        os.add_dll_directory(str(Path(lib_path).parent))
-                    reg_fn(ep_name, lib_path)
-                    _REGISTERED_LIBS[ep_name] = lib_path
-                    _REGISTRATION_SOURCES[ep_name] = f"Windows ML 2.0 Catalog ({Path(lib_path).name})"
-                except Exception as exc:
-                    print(f"[NPU] WinML EP registration failed ({ep_name}): {exc}")
+    # 2. Direct Windows 11 AppX WinML AMD NPU EP Package (instant, zero WinAppSDK bootstrap needed!)
+    for dll, pkg_label in _discover_windows_appx_ep_dlls("amd"):
+        ok, msg = _register_ort_ep_library(ort, "VitisAIExecutionProvider", str(dll), pkg_label)
+        if ok:
+            return True, msg
+        errors.append(msg)
 
-        if "VitisAIExecutionProvider" in _REGISTERED_LIBS:
-            return True, _REGISTRATION_SOURCES["VitisAIExecutionProvider"]
+    # 3. Local Ryzen AI Software Deployment (`onnxruntime_vitisai_ep.dll` or `onnxruntime_providers_vitisai.dll`)
+    bundle = get_bundle_dir()
+    local_candidates: List[Path] = [
+        bundle / "ryzen_ai_dlls" / "onnxruntime_vitisai_ep.dll",
+        bundle / "ryzen_ai_dlls" / "onnxruntime_providers_vitisai.dll",
+    ]
+    for rai_dir in _discover_ryzen_ai_install_dirs():
+        for sub in ("deployment", "voe-4.0-win_amd64"):
+            local_candidates.append(rai_dir / sub / "onnxruntime_vitisai_ep.dll")
+            local_candidates.append(rai_dir / sub / "onnxruntime_providers_vitisai.dll")
 
-    if callable(reg_fn):
-        candidate_dlls: List[Path] = []
-        bundle = get_bundle_dir()
-        candidate_dlls.append(bundle / "ryzen_ai_dlls" / "onnxruntime_providers_vitisai.dll")
-        for rai_dir in _discover_ryzen_ai_install_dirs():
-            candidate_dlls.append(rai_dir / "deployment" / "onnxruntime_providers_vitisai.dll")
-            candidate_dlls.append(rai_dir / "voe-4.0-win_amd64" / "onnxruntime_providers_vitisai.dll")
+    for dll in local_candidates:
+        if dll.exists():
+            ok, msg = _register_ort_ep_library(
+                ort, "VitisAIExecutionProvider", str(dll), f"Ryzen AI Local ({dll.parent.name})"
+            )
+            if ok:
+                return True, msg
+            errors.append(msg)
 
-        for dll in candidate_dlls:
-            if dll.exists():
-                try:
-                    if hasattr(os, "add_dll_directory"):
-                        os.add_dll_directory(str(dll.parent))
-                    reg_fn("VitisAIExecutionProvider", str(dll))
-                    _REGISTERED_LIBS["VitisAIExecutionProvider"] = str(dll)
-                    src = f"Ryzen AI Local Deployment ({dll.parent})"
-                    _REGISTRATION_SOURCES["VitisAIExecutionProvider"] = src
-                    return True, src
-                except Exception as exc:
-                    print(f"[NPU] Local AMD DLL registration failed ({dll}): {exc}")
+    # 4. Windows ML 2.0 ExecutionProviderCatalog (auto-downloads signed AMD NPU EP from Microsoft Store / WU!)
+    winml_eps = _probe_winml_catalog(show_ui=show_ui)
+    for ep_name, lib_path in winml_eps.items():
+        if lib_path and os.path.exists(lib_path):
+            ok, msg = _register_ort_ep_library(
+                ort, ep_name, lib_path, f"Windows ML 2.0 Catalog ({Path(lib_path).name})"
+            )
+            if ok and ep_name == "VitisAIExecutionProvider":
+                return True, msg
+            if not ok and ep_name == "VitisAIExecutionProvider":
+                errors.append(msg)
 
-    return False, "VitisAIExecutionProvider not active"
+    # Re-scan AppX once in case WinML Catalog just downloaded the package
+    if winml_eps or show_ui:
+        for dll, pkg_label in _discover_windows_appx_ep_dlls("amd"):
+            ok, msg = _register_ort_ep_library(ort, "VitisAIExecutionProvider", str(dll), pkg_label)
+            if ok:
+                return True, msg
+
+    detail = errors[-1] if errors else (_LAST_WINML_PROBE_ERR or "VitisAI EP AppX / WinAppSDK not found")
+    return False, f"VitisAIExecutionProvider not active ({detail})"
 
 
 def ensure_intel_npu_ready(show_ui: bool = False) -> Tuple[bool, str]:
-    """Ensure Intel NPU runtime is ready (via bundled OpenVINO NPU plugin or Windows ML 2.0)."""
+    """Ensure Intel NPU runtime is ready (bundled OpenVINO NPU plugin, AppX, or Windows ML 2.0)."""
     ov_ok, ov_desc, _ = probe_openvino_npu()
     if ov_ok:
         return True, ov_desc
@@ -367,21 +508,19 @@ def ensure_intel_npu_ready(show_ui: bool = False) -> Tuple[bool, str]:
     if cached and os.path.exists(cached):
         return True, _REGISTRATION_SOURCES.get("OpenVINOExecutionProvider", "Windows ML OpenVINO")
 
-    reg_fn = getattr(ort, "register_execution_provider_library", None)
-    if callable(reg_fn):
-        winml_eps = _probe_winml_catalog(show_ui=show_ui)
-        lib_path = winml_eps.get("OpenVINOExecutionProvider")
-        if lib_path and os.path.exists(lib_path):
-            try:
-                if hasattr(os, "add_dll_directory"):
-                    os.add_dll_directory(str(Path(lib_path).parent))
-                reg_fn("OpenVINOExecutionProvider", lib_path)
-                _REGISTERED_LIBS["OpenVINOExecutionProvider"] = lib_path
-                src = f"Windows ML 2.0 OpenVINO ({Path(lib_path).name})"
-                _REGISTRATION_SOURCES["OpenVINOExecutionProvider"] = src
-                return True, src
-            except Exception as exc:
-                print(f"[NPU:Intel] WinML OpenVINO registration failed: {exc}")
+    for dll, pkg_label in _discover_windows_appx_ep_dlls("intel"):
+        ok, msg = _register_ort_ep_library(ort, "OpenVINOExecutionProvider", str(dll), pkg_label)
+        if ok:
+            return True, msg
+
+    winml_eps = _probe_winml_catalog(show_ui=show_ui)
+    lib_path = winml_eps.get("OpenVINOExecutionProvider")
+    if lib_path and os.path.exists(lib_path):
+        ok, msg = _register_ort_ep_library(
+            ort, "OpenVINOExecutionProvider", lib_path, f"Windows ML 2.0 OpenVINO ({Path(lib_path).name})"
+        )
+        if ok:
+            return True, msg
 
     return False, ov_desc
 
@@ -539,8 +678,7 @@ def _build_amd_npu_session(
 ):
     import onnxruntime as ort
 
-    sess_opts = ort.SessionOptions()
-    sess_opts.log_severity_level = 2
+    os.environ.setdefault("Runtime.disable_residency_controller", "false")
 
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -551,16 +689,19 @@ def _build_amd_npu_session(
     if enable_report:
         os.environ["XLNX_ONNX_EP_REPORT_FILE"] = f"{cache_key}_report.json"
 
-    vai_opts = {
+    base_vai_opts = {
         "cache_dir": str(cache_dir.resolve()),
         "cache_key": cache_key,
         "enable_cache_file_io_in_mem": "0",
     }
-    if not ctx_path.exists() and config_path.exists():
-        vai_opts["config_file"] = str(config_path.resolve())
 
     # Path A: Native Ryzen AI VitisAIExecutionProvider
     if "VitisAIExecutionProvider" in ort.get_available_providers():
+        vai_opts = dict(base_vai_opts)
+        if not ctx_path.exists() and config_path.exists():
+            vai_opts["config_file"] = str(config_path.resolve())
+        sess_opts = ort.SessionOptions()
+        sess_opts.log_severity_level = 2
         target_file = ctx_path if ctx_path.exists() else model_path
         if not ctx_path.exists():
             sess_opts.add_session_config_entry("ep.context_enable", "1")
@@ -569,34 +710,50 @@ def _build_amd_npu_session(
         sess = ort.InferenceSession(
             str(target_file),
             sess_options=sess_opts,
-            providers=["VitisAIExecutionProvider"],
-            provider_options=[vai_opts],
+            providers=["VitisAIExecutionProvider", "CPUExecutionProvider"],
+            provider_options=[vai_opts, {}],
         )
         return sess, "AMD XDNA NPU (VitisAI BF16)"
 
-    # Path B: Windows ML 2.0 EP Device API
+    # Path B: Windows ML 2.0 / Plugin EP Device API (`onnxruntime_vitisai_ep.dll`)
     get_ep_devs = getattr(ort, "get_ep_devices", None)
     if vai_ready and callable(get_ep_devs):
-        npu_devs = [
-            d
-            for d in get_ep_devs()
-            if getattr(d, "ep_name", "") == "VitisAIExecutionProvider"
-        ]
+        all_devs = list(get_ep_devs())
+        npu_devs = [d for d in all_devs if getattr(d, "ep_name", "") == "VitisAIExecutionProvider"]
+        cpu_devs = [d for d in all_devs if getattr(d, "ep_name", "") == "CPUExecutionProvider"]
         if npu_devs:
-            winml_opts = {}
+            opt_variants = []
             if config_path.exists():
-                winml_opts["config_file"] = str(config_path.resolve())
-            sess_opts.add_provider_for_devices([npu_devs[0]], winml_opts)
-            if not ctx_path.exists() and hasattr(ort, "ModelCompiler"):
+                v1 = dict(base_vai_opts)
+                v1["config_file"] = str(config_path.resolve())
+                opt_variants.append(v1)
+            opt_variants.append(dict(base_vai_opts))
+            opt_variants.append({})
+
+            last_exc: Optional[Exception] = None
+            for winml_opts in opt_variants:
                 try:
-                    compiler = ort.ModelCompiler(sess_opts, str(model_path))
-                    compiler.compile_to_file(str(ctx_in_cache))
-                    ctx_path = ctx_in_cache
+                    sess_opts = ort.SessionOptions()
+                    sess_opts.log_severity_level = 2
+                    sess_opts.add_provider_for_devices([npu_devs[0]], winml_opts)
+                    if cpu_devs:
+                        sess_opts.add_provider_for_devices([cpu_devs[0]], {})
+                    if not ctx_path.exists() and hasattr(ort, "ModelCompiler"):
+                        try:
+                            compiler = ort.ModelCompiler(sess_opts, str(model_path))
+                            compiler.compile_to_file(str(ctx_in_cache))
+                            if ctx_in_cache.exists():
+                                ctx_path = ctx_in_cache
+                        except Exception as c_exc:
+                            print(f"[NPU:AMD-WinML] ModelCompiler note: {c_exc}")
+                    target_file = ctx_path if ctx_path.exists() else model_path
+                    sess = ort.InferenceSession(str(target_file), sess_options=sess_opts)
+                    return sess, "AMD XDNA NPU (WinML VitisAI)"
                 except Exception as exc:
-                    print(f"[NPU:AMD-WinML] ModelCompiler note: {exc}")
-            target_file = ctx_path if ctx_path.exists() else model_path
-            sess = ort.InferenceSession(str(target_file), sess_options=sess_opts)
-            return sess, "AMD XDNA NPU (WinML VitisAI)"
+                    last_exc = exc
+                    print(f"[NPU:AMD-WinML] Session attempt with opts={list(winml_opts.keys())} failed: {exc}")
+            if last_exc is not None:
+                raise RuntimeError(f"AMD WinML VitisAI session init failed: {last_exc}") from last_exc
 
     raise RuntimeError(
         f"AMD Ryzen AI NPU is not active ({vai_src}). "
@@ -868,15 +1025,20 @@ def install_windows_npu_runtime_interactive() -> Tuple[bool, str]:
     if ov_ok:
         return True, f"Intel NPU Ready via bundled {ov_src}"
 
+    # Try immediate activation first (may already be present as Windows 11 AppX!)
+    vai_ok, vai_src = ensure_vitisai_provider_registered(show_ui=False)
+    if vai_ok:
+        return True, f"AMD NPU Ready: {vai_src}"
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if not check_winappsdk_installed():
+    for pkg_id in ("Microsoft.WindowsAppRuntime.2.0", "Microsoft.WindowsAppRuntime.1.8"):
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     "winget",
                     "install",
                     "--id",
-                    "Microsoft.WindowsAppRuntime.1.8",
+                    pkg_id,
                     "--accept-package-agreements",
                     "--accept-source-agreements",
                     "--silent",
@@ -884,8 +1046,10 @@ def install_windows_npu_runtime_interactive() -> Tuple[bool, str]:
                 timeout=180.0,
                 creationflags=creationflags,
             )
+            if proc.returncode == 0:
+                break
         except Exception:
-            pass
+            continue
 
     vai_ok, vai_src = ensure_vitisai_provider_registered(show_ui=True)
     if vai_ok:
@@ -897,7 +1061,7 @@ def install_windows_npu_runtime_interactive() -> Tuple[bool, str]:
 
     return (
         False,
-        "Could not activate an AMD or Intel NPU runtime automatically.\n"
-        "• AMD Ryzen AI PCs: ensure AMD NPU Driver (32.0.203.280+) & Windows App SDK 2.x / Ryzen AI 1.9 are installed.\n"
-        "• Intel Core Ultra PCs: ensure Intel(R) AI Boost NPU driver (32.0.100.3104+) is enabled in Device Manager.",
+        f"Could not activate AMD or Intel NPU runtime ({vai_src}).\n"
+        "• AMD Ryzen AI PCs: ensure Windows Update / Windows App SDK 2.x or AMD Ryzen AI 1.9 is installed.\n"
+        "• Intel Core Ultra PCs: ensure Intel(R) AI Boost NPU driver is enabled in Device Manager.",
     )

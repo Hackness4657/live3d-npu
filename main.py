@@ -71,7 +71,18 @@ def _run_self_test() -> int:
 
     import onnxruntime as ort
 
-    print(f"[SelfTest] ONNX Runtime {ort.__version__} | Providers: {ort.get_available_providers()}")
+    print(
+        f"[SelfTest] ONNX Runtime {ort.__version__} | Providers: {ort.get_available_providers()} | "
+        f"register_ep={callable(getattr(ort, 'register_execution_provider_library', None))}"
+    )
+
+    if sys.platform == "win32":
+        import winui3.microsoft.windows.ai.machinelearning as _winml  # noqa: F401
+        from winui3.microsoft.windows.applicationmodel.dynamicdependency.bootstrap import (  # noqa: F401
+            initialize as _wasdk_init,
+        )
+
+        print("[SelfTest] Windows ML (winui3 / wasdk) bindings OK.")
 
     try:
         import openvino as ov
