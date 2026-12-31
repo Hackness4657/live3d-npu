@@ -129,36 +129,34 @@ jobs:
           name: Live3D-NPU-Portable-Win64
           path: dist/Live3D-NPU-Portable-Win64.zip
 
-      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.0.1)
+      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.0.2)
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $tag = "v2.0.1"
+          $tag = "v2.0.2"
           $notes = @'
-          ## Live 3D NPU v2.0.1 — AMD XDNA 2 WinML Hotfix & GUI Polish
+          ## Live 3D NPU v2.0.2 — 64-Bit Win32 GDI Display Fix (Verified on AMD Ryzen AI Max+ 395!)
 
-          ### 🔧 Fixed in v2.0.1
-          - **Fixed AMD Ryzen AI XDNA 2 `VitisAIExecutionProvider not active` on Windows 11**:
-            - Added instant direct discovery of Windows 11's installed WinML AMD NPU AppX package (`onnxruntime_vitisai_ep.dll`), plus Ryzen AI 1.8/1.9 local deployment & bundled Windows ML 2.0 (`wasdk` / `winui3`) `ExecutionProviderCatalog` auto-download.
-            - Fixed `onnxruntime_providers_shared.dll` search path resolution (`WinError 1114` prevention) and added `Runtime.disable_residency_controller=false` safety guard for VitisAI EP 2.x.
-            - Added explicit `enable_f32_to_bf16_conversion: true` and CPU boundary fallback device for rock-solid BF16 compilation on AMD Ryzen AI Max+ 395.
-          - **Fixed CustomTkinter Scrollable Tab Switching & Model Status Badges**:
-            - Fixed bug where Tab 4 (`System & NPU`) visually overlapped Tab 1 (`Spatial Desktop`) on launch.
-            - Fixed hidden right-side model status badges (`Bundled ONNX Ready` / `NPU Cached`) and reorganized NPU diagnostic buttons into 2 crisp full-width rows.
+          ### 🔧 Fixed in v2.0.2
+          - **Fixed `argument 10: OverflowError: int too long to convert` when presenting live 3D frames on 64-bit Windows**:
+            - Declared strict 64-bit `ctypes` `argtypes`/`restype` for `gdi32.StretchDIBits` (`LPCVOID` pointer for arg 10) and ALL Win32 `user32` / `gdi32` / `kernel32` / `dwmapi` handles across display, capture, cursor cloak, and single-instance modules.
+            - Added live 64-bit `Win32BorderlessPresenter` + `StretchDIBits` blit verification to CI `--self-test`.
+          - **Verified 100% Plug-and-Play AMD XDNA 2 NPU Execution**:
+            - Confirmed live detection & activation of AMD Ryzen AI Max+ 395 (`50+ TOPS`, Windows 11 AppX `VitisAIExecutionProvider`) out-of-the-box with zero manual SDK setup!
 
-          ### 🚀 Install
-          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (no admin required), and press **`Alt + G`**!
+          ### 🚀 Upgrade
+          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (keeps your settings), and press **`Alt + G`** to enjoy Windows in 3D!
           '@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" --clobber
-            gh release edit $tag --title "Live 3D NPU v2.0.1 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" --notes $notes
+            gh release edit $tag --title "Live 3D NPU v2.0.2 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" --notes $notes
           } else {
             gh release create $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" `
               --target "${{ github.sha }}" `
-              --title "Live 3D NPU v2.0.1 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" `
+              --title "Live 3D NPU v2.0.2 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" `
               --notes $notes
           }

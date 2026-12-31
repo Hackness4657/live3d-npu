@@ -2,7 +2,7 @@
 ; Produces ONE self-contained installer: dist\installer\Live3D-NPU-Setup.exe (no UAC admin required!)
 
 #define MyAppName "Live 3D NPU"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.2"
 #define MyAppPublisher "Hackness4657"
 #define MyAppURL "https://github.com/Hackness4657/live3d-npu"
 #define MyAppExeName "Live3D-NPU.exe"

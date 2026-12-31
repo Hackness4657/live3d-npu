@@ -36,12 +36,145 @@ _OCR_CURSOR_IDS = (
     32650,  # OCR_APPSTARTING
 )
 SPI_SETCURSORS = 0x0057
+_LRESULT = ctypes.c_ssize_t
+_WIN32_CONFIGURED = False
+
+
+def _configure_win32_api() -> None:
+    """Declare strict 64-bit argtypes/restype for every Win32 ctypes call.
+
+    Without explicit argtypes/restype, ctypes defaults ints to 32-bit c_int, which
+    causes `OverflowError: int too long to convert` whenever a 64-bit pointer or
+    handle (e.g. numpy buffer address > 4GB passed to StretchDIBits) is used on x64 Windows.
+    """
+    global _WIN32_CONFIGURED
+    if _WIN32_CONFIGURED or sys.platform != "win32":
+        return
+    _WIN32_CONFIGURED = True
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+
+    # --- kernel32 ---
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    # --- gdi32 ---
+    gdi32.GetStockObject.argtypes = [ctypes.c_int]
+    gdi32.GetStockObject.restype = wintypes.HGDIOBJ
+    gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetStretchBltMode.restype = ctypes.c_int
+    gdi32.StretchDIBits.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.LPCVOID,
+        wintypes.LPCVOID,
+        wintypes.UINT,
+        wintypes.DWORD,
+    ]
+    gdi32.StretchDIBits.restype = ctypes.c_int
+
+    # --- user32 ---
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = _LRESULT
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.SetLayeredWindowAttributes.argtypes = [
+        wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD
+    ]
+    user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    try:
+        user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    except AttributeError:
+        pass
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.ShowCursor.argtypes = [wintypes.BOOL]
+    user32.ShowCursor.restype = ctypes.c_int
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT
+    ]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+    ]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = _LRESULT
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.PostThreadMessageW.argtypes = [
+        wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.PostThreadMessageW.restype = wintypes.BOOL
+    user32.SystemParametersInfoW.argtypes = [
+        wintypes.UINT, wintypes.UINT, wintypes.LPVOID, wintypes.UINT
+    ]
+    user32.SystemParametersInfoW.restype = wintypes.BOOL
+    user32.CreateCursor.argtypes = [
+        wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.LPCVOID, wintypes.LPCVOID,
+    ]
+    user32.CreateCursor.restype = wintypes.HANDLE
+    user32.CopyIcon.argtypes = [wintypes.HANDLE]
+    user32.CopyIcon.restype = wintypes.HANDLE
+    user32.SetSystemCursor.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    user32.SetSystemCursor.restype = wintypes.BOOL
+    user32.DestroyCursor.argtypes = [wintypes.HANDLE]
+    user32.DestroyCursor.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+
+_configure_win32_api()
 
 
 def restore_system_cursors() -> None:
     """Immediately restore all Windows system cursors from the active OS cursor scheme."""
     if sys.platform != "win32":
         return
+    _configure_win32_api()
     try:
         ctypes.windll.user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
     except Exception:
@@ -52,6 +185,7 @@ def run_cursor_watchdog_cli(parent_pid: int) -> int:
     """Watchdog subprocess (`--cursor-watchdog <pid>`): restores OS cursors if parent crashes."""
     if sys.platform != "win32" or parent_pid <= 0:
         return 0
+    _configure_win32_api()
     SYNCHRONIZE = 0x00100000
     INFINITE = 0xFFFFFFFF
     kernel32 = ctypes.windll.kernel32
@@ -354,8 +488,10 @@ class Win32BorderlessPresenter:
             x, y, w, h = monitor.x, monitor.y, monitor.width, monitor.height
 
         self.hwnd = self.user32.CreateWindowExW(
-            ex_style, class_name, title, style, x, y, w, h, 0, 0, hinstance, 0
+            ex_style, class_name, title, style, x, y, w, h, None, None, hinstance, None
         )
+        if not self.hwnd:
+            raise RuntimeError("CreateWindowExW failed to create 3D presenter window.")
         if self._click_through:
             self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA)
         # Hide this 3D overlay window from WGC / DXGI capture to prevent mirror feedback
@@ -420,7 +556,7 @@ class Win32BorderlessPresenter:
     def poll_events(self) -> bool:
         """Process pending Win32 messages. Returns False if window should close."""
         PM_REMOVE = 0x0001
-        while self.user32.PeekMessageW(ctypes.byref(self._msg), 0, 0, 0, PM_REMOVE):
+        while self.user32.PeekMessageW(ctypes.byref(self._msg), None, 0, 0, PM_REMOVE):
             if self._msg.message == 0x0012:  # WM_QUIT
                 self.closed = True
                 return False
@@ -454,7 +590,7 @@ class Win32BorderlessPresenter:
             self.hdc,
             0, 0, dst_w, dst_h,
             0, 0, src_w, src_h,
-            buf.ctypes.data,
+            ctypes.c_void_p(buf.ctypes.data),
             ctypes.byref(self._bmi),
             DIB_RGB_COLORS,
             SRCCOPY,

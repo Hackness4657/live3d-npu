@@ -37,9 +37,48 @@ _IGNORED_WINDOW_TITLES = {
 _DESKTOP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
 
+_CAPTURE_WIN32_INIT = False
+
+
+def _ensure_capture_win32_types() -> None:
+    global _CAPTURE_WIN32_INIT
+    if _CAPTURE_WIN32_INIT or sys.platform != "win32":
+        return
+    _CAPTURE_WIN32_INIT = True
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        pass
+
+
+_ensure_capture_win32_types()
+
+
 def _get_window_rect_win32(hwnd: int) -> Optional[Rect]:
     if sys.platform != "win32" or not hwnd:
         return None
+    _ensure_capture_win32_types()
     user32 = ctypes.windll.user32
     rect = wintypes.RECT()
     # Prefer DWM extended frame bounds (excludes invisible Windows 11 drop-shadow borders!)

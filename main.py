@@ -117,6 +117,20 @@ def _run_self_test() -> int:
         assert out_s.shape == (1, 3, 540, 1920), f"Unexpected stereo shape: {out_s.shape}"
         print("[SelfTest] Bundled Depth + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
 
+    if sys.platform == "win32":
+        import numpy as np
+        from live3d.win32_display import Win32BorderlessPresenter, list_monitors
+
+        mons = list_monitors()
+        pres = Win32BorderlessPresenter(monitor=mons[0], windowed_preview=True)
+        try:
+            dummy_sbs = np.zeros((540, 1920, 3), dtype=np.uint8)
+            pres.present(dummy_sbs)
+            pres.poll_events()
+        finally:
+            pres.close()
+        print("[SelfTest] Win32 64-bit GDI StretchDIBits presenter blit OK!")
+
     print("[SelfTest] ALL CHECKS PASSED.")
     return 0
 
