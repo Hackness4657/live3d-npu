@@ -43,7 +43,7 @@ class RunConfig:
     windowed_preview: bool = False
     click_through: bool = False         # experimental single-screen click-through (default OFF)
     backend: str = "npu"                # "npu" (Auto AMD/Intel) | "amd_npu" | "intel_npu" | "cpu"
-    depth_model: Path = Path("models/da2_small_168x294.onnx")
+    depth_model: Path = Path("models/midas_small_224x384.onnx")
     stereo_model: Path = Path("models/mpi_stereo_960x540_p13.onnx")
     target_fps: int = 60
     params: Live3DParams = field(default_factory=Live3DParams)
@@ -88,6 +88,8 @@ def run_live_session(
         output_height=out_mon.height,
     )
 
+    # Push WGC frames directly into engine on capture arrival (decoupled from Win32 presentation!)
+    use_direct_push = cfg.capture_mode.lower().strip() != "dxgi"
     cap = create_capture(
         mode=cfg.capture_mode,
         window_name=cfg.window_name,
@@ -95,11 +97,12 @@ def run_live_session(
         target_fps=cfg.target_fps,
         cursor_capture=cfg.capture_cursor,
         draw_border=False,
+        on_frame=engine.submit_frame if use_direct_push else None,
     )
 
     print("[Capture] Waiting for first frame...")
     first = wait_for_first_frame(cap, timeout_sec=10.0)
-    print(f"[Capture] Locked: {first.shape[1]}x{first.shape[0]} ({cfg.capture_mode.upper()})")
+    print(f"[Capture] Locked: {first.shape[1]}x{first.shape[0]}x{first.shape[2]} ({cfg.capture_mode.upper()})")
     engine.submit_frame(first)
 
     params = cfg.params
@@ -208,14 +211,15 @@ def run_live_session(
 
     _sync_cloak()
 
-    # Decoupled 120Hz UI / Spatial Cursor presentation loop
-    ui_interval = 1.0 / 120.0
+    # Event-driven ultra-low-latency presentation loop (0ms wait on new frames; 60Hz cursor-only cap)
+    cursor_only_interval = 1.0 / 60.0
     last_frame_id: Optional[int] = None
     last_seq: int = -1
     last_cursor: Optional[tuple[float, float]] = None
     last_toast_vis: bool = False
     last_click_through: bool = bool(params.click_through)
     last_topmost_t: float = time.perf_counter()
+    last_present_t: float = 0.0
 
     try:
         while not local_stop.is_set() and presenter.poll_events():
@@ -231,30 +235,36 @@ def run_live_session(
                     duration_sec=2.4,
                 )
 
-            frame = cap.get_latest_frame()
-            if frame is not None and id(frame) != last_frame_id:
-                last_frame_id = id(frame)
-                engine.submit_frame(frame)
+            if not use_direct_push:
+                frame = cap.get_latest_frame()
+                if frame is not None and id(frame) != last_frame_id:
+                    last_frame_id = id(frame)
+                    engine.submit_frame(frame)
 
             cur_norm = presenter.get_cursor_norm_in_rect(cap.get_capture_rect())
             cur_seq = engine.frame_seq
             toast_vis = engine.is_toast_visible()
 
-            if cur_seq != last_seq or cur_norm != last_cursor or toast_vis != last_toast_vis:
-                out_bgr = engine.render_presentable_frame(source_cursor_norm=cur_norm)
-                if out_bgr is not None:
-                    presenter.present(out_bgr)
+            new_video = cur_seq != last_seq
+            cursor_or_toast = (cur_norm != last_cursor or toast_vis != last_toast_vis) and (
+                (t0 - last_present_t) >= cursor_only_interval
+            )
+
+            if new_video or cursor_or_toast:
+                out_img = engine.render_presentable_frame(source_cursor_norm=cur_norm)
+                if out_img is not None:
+                    presenter.present(out_img)
                     last_seq = cur_seq
                     last_cursor = cur_norm
                     last_toast_vis = toast_vis
+                    last_present_t = time.perf_counter()
+            else:
+                # Sleep until the stereo thread finishes the next 60fps frame (or 8ms max for message pump)
+                engine.wait_for_new_frame(timeout_sec=0.008)
 
             if t0 - last_topmost_t >= 1.0:
                 presenter.reassert_topmost()
                 last_topmost_t = t0
-
-            dt = time.perf_counter() - t0
-            if dt < ui_interval:
-                time.sleep(ui_interval - dt)
     finally:
         cursor_cloak.disable()
         hotkey_listener.stop()

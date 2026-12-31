@@ -1098,9 +1098,9 @@ def _build_amd_npu_session(
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Fresh v220 cache key so v2.2.0 INT8 (u8s8) & fast 168x294 models are benchmark-selected cleanly
-    v220_key = f"{cache_key}_v220"
-    meta_path = cache_dir / f"{v220_key}_probe.meta.json"
+    # Fresh v230 cache key so Pure-CNN MiDaS 224x384 & cleaned ViT QDQ models are benchmark-selected
+    v230_key = f"{cache_key}_v230"
+    meta_path = cache_dir / f"{v230_key}_probe.meta.json"
 
     # Candidate model priority for AMD XDNA 2 WinML Store EP (`2.1000.81.0` / `1.8.80.0`):
     #   1. Pre-compiled genuine EPContext (`*_ctx.onnx` beside model, loads in <0.9s!)
@@ -1140,7 +1140,7 @@ def _build_amd_npu_session(
         _set_ucrt_env_var("Runtime.disable_residency_controller", "false")
         so = ort.SessionOptions()
         so.log_severity_level = 2
-        so.intra_op_num_threads = min(8, max(4, (os.cpu_count() or 8) // 2))
+        so.intra_op_num_threads = min(6, max(2, (os.cpu_count() or 8) // 4))
         so.inter_op_num_threads = 1
         if strat_id.startswith("winml_"):
             _apply_amd_winml_session_options(ort, so, strat_id, npu_devs, config_path)
@@ -1148,7 +1148,7 @@ def _build_amd_npu_session(
         else:
             vai_opts: Dict[str, str] = {
                 "cache_dir": str(cache_dir.resolve()),
-                "cache_key": v220_key,
+                "cache_key": v230_key,
                 "enable_cache_file_io_in_mem": "0",
             }
             if strat_id == "legacy_vitisai_cfg" and config_path.exists():
@@ -1205,7 +1205,7 @@ def _build_amd_npu_session(
     probe_notes: List[str] = []
 
     def _probe_one(cand: Path, strat_id: str, use_mc: bool, timeout_s: float = 120.0) -> Tuple[Dict[str, Any], Path]:
-        cand_ctx = cache_dir / f"{v220_key}_{cand.stem}_ctx.onnx"
+        cand_ctx = cache_dir / f"{v230_key}_{cand.stem}_ctx.onnx"
         print(
             f"[NPU:AMD-Probe] Testing {cand.name} | strategy={strat_id} (compiler={use_mc}) in isolated worker..."
         )
@@ -1217,7 +1217,7 @@ def _build_amd_npu_session(
                 "use_compiler": use_mc,
                 "config_path": str(config_path.resolve()) if config_path.exists() else "",
                 "cache_dir": str(cache_dir.resolve()),
-                "cache_key": f"{v220_key}_{cand.stem}",
+                "cache_key": f"{v230_key}_{cand.stem}",
             },
             timeout_sec=timeout_s,
         )
@@ -1270,7 +1270,7 @@ def _build_amd_npu_session(
                 if res.get("ok") and res.get("npu_active"):
                     return _commit_winner(tf, strat_id, res)
 
-        # 2. Static QDQ models: test INT8 u8s8 first; if >45ms and a16w8 also exists, compare and pick fastest!
+        # 2. Static QDQ models: test INT8 u8s8 first; if >25ms and a16w8 also exists, compare and pick fastest!
         qdq_winners: List[Tuple[float, Path, str, Dict[str, Any]]] = []
         winml_strats = (
             ("winml_npu_dev", True),
@@ -1285,8 +1285,8 @@ def _build_amd_npu_session(
                     ms = float(res.get("measured_ms") or 999.0)
                     qdq_winners.append((ms, tf, strat_id, res))
                     break
-            # Fast-accept if first QDQ candidate (u8s8 INT8) is already <= 45ms!
-            if qdq_winners and qdq_winners[0][0] <= 45.0:
+            # Fast-accept if first QDQ candidate (u8s8 INT8) is already <= 25ms!
+            if qdq_winners and qdq_winners[0][0] <= 25.0:
                 break
 
         if qdq_winners:
@@ -1571,14 +1571,14 @@ def benchmark_and_warmup_npu(
 
     use_fast_stereo = not s_info.get("npu_active", False)
     if use_fast_stereo:
-        # Benchmark at real Native 4K Half-SBS (1920x2160/eye -> 3840x2160) unless fast preset (640x360)
+        # Benchmark Direct-4K 32-bit BGRA Half-SBS (3840x2160 -> 1920x2160/eye) unless fast FHD preset
         bench_h, bench_w = (1080, 960) if s_w <= 640 else (2160, 1920)
-        fast_synth = FastZeroGPUStereoSynthesizer(bench_h, bench_w)
-        dummy_bgr_u8 = np.random.randint(0, 255, (bench_h, bench_w, 3), dtype=np.uint8)
+        fast_synth = FastZeroGPUStereoSynthesizer(bench_h, bench_w, channels=4)
+        dummy_bgra_u8 = np.random.randint(0, 255, (bench_h, bench_w * 2, 4), dtype=np.uint8)
         dummy_disp_hw = np.full((d_h, d_w), 0.5, dtype=np.float32)
         for _ in range(max(1, warmup_iters)):
             d_sess.run(None, d_feeds)
-            fast_synth.synthesize_bgr(dummy_bgr_u8, dummy_disp_hw)
+            fast_synth.synthesize_bgr(dummy_bgra_u8, dummy_disp_hw)
 
         t0 = time.perf_counter()
         for _ in range(max(1, timed_iters)):
@@ -1587,9 +1587,9 @@ def benchmark_and_warmup_npu(
 
         t1 = time.perf_counter()
         for _ in range(max(1, timed_iters)):
-            fast_synth.synthesize_bgr(dummy_bgr_u8, dummy_disp_hw)
+            fast_synth.synthesize_bgr(dummy_bgra_u8, dummy_disp_hw)
         avg_s_ms = ((time.perf_counter() - t1) * 1000.0) / max(1, timed_iters)
-        s_tag = "FHD-0%GPU" if s_w <= 640 else "4K-0%GPU"
+        s_tag = "FHD-0%GPU" if s_w <= 640 else "4K-BGRA-0%GPU"
     else:
         s_feeds = {
             inp.name: np.random.rand(*[int(x) for x in inp.shape]).astype(np.float32)

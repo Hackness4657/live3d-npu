@@ -191,7 +191,7 @@ def _get_monitor_rect_1based(monitor_index: int) -> Rect:
 class BaseCapture(ABC):
     @abstractmethod
     def get_latest_frame(self) -> Optional[np.ndarray]:
-        """Return latest captured frame as contiguous HxWx3 BGR uint8 array, or None."""
+        """Return latest captured frame as contiguous HxWx4 BGRA (or HxWx3 BGR) uint8 array, or None."""
 
     @abstractmethod
     def get_capture_rect(self) -> Optional[Rect]:
@@ -203,7 +203,7 @@ class BaseCapture(ABC):
 
 
 class WGCCapture(BaseCapture):
-    """Windows Graphics Capture (WinRT) via `windows-capture` with smart window resolution."""
+    """Windows Graphics Capture (WinRT) via `windows-capture` with zero-conversion 32-bit BGRA & direct push."""
 
     def __init__(
         self,
@@ -211,15 +211,17 @@ class WGCCapture(BaseCapture):
         monitor_index: Optional[int] = 1,
         cursor_capture: bool = False,
         draw_border: bool = False,
+        on_frame=None,
     ) -> None:
         from windows_capture import Frame, InternalCaptureControl, WindowsCapture
 
         self._lock = threading.Lock()
-        self._latest_bgr: Optional[np.ndarray] = None
+        self._latest_bgra: Optional[np.ndarray] = None
         self._control: Optional[InternalCaptureControl] = None
         self._closed = False
         self._hwnd: Optional[int] = None
         self._monitor_rect: Rect = _get_monitor_rect_1based(monitor_index or 1)
+        self._on_frame = on_frame
 
         resolved_title = None
         if window_name:
@@ -240,10 +242,18 @@ class WGCCapture(BaseCapture):
         @self._capture.event
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl) -> None:
             self._control = capture_control
-            bgra = frame.frame_buffer
-            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+            # Keep native 32-bit BGRA directly (zero BGRA->BGR channel stripping!)
+            bgra = np.ascontiguousarray(frame.frame_buffer, dtype=np.uint8)
+            if bgra is frame.frame_buffer:
+                bgra = bgra.copy()
             with self._lock:
-                self._latest_bgr = bgr
+                self._latest_bgra = bgra
+            cb = self._on_frame
+            if cb is not None:
+                try:
+                    cb(bgra)
+                except Exception:
+                    pass
 
         @self._capture.event
         def on_closed() -> None:
@@ -257,7 +267,7 @@ class WGCCapture(BaseCapture):
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
         with self._lock:
-            return self._latest_bgr
+            return self._latest_bgra
 
     def get_capture_rect(self) -> Optional[Rect]:
         if self._is_window_mode and self._hwnd:
@@ -268,6 +278,7 @@ class WGCCapture(BaseCapture):
 
     def stop(self) -> None:
         self._closed = True
+        self._on_frame = None
         if self._control is not None:
             try:
                 self._control.stop()
@@ -287,10 +298,12 @@ class AutoFollowWindowCapture(BaseCapture):
         fallback_monitor_index: int = 1,
         cursor_capture: bool = False,
         draw_border: bool = False,
+        on_frame=None,
     ) -> None:
         self._fallback_mon = fallback_monitor_index
         self._cursor_capture = cursor_capture
         self._draw_border = draw_border
+        self._on_frame = on_frame
 
         self._lock = threading.Lock()
         self._active_cap: Optional[WGCCapture] = None
@@ -302,6 +315,15 @@ class AutoFollowWindowCapture(BaseCapture):
         self._switch_target()
         self._watcher = threading.Thread(target=self._watch_loop, daemon=True)
         self._watcher.start()
+
+    def _forward_frame(self, bgra: np.ndarray) -> None:
+        self._last_good_frame = bgra
+        cb = self._on_frame
+        if cb is not None:
+            try:
+                cb(bgra)
+            except Exception:
+                pass
 
     def _switch_target(self) -> None:
         fg = get_foreground_capturable_window()
@@ -323,6 +345,7 @@ class AutoFollowWindowCapture(BaseCapture):
                 monitor_index=self._fallback_mon,
                 cursor_capture=self._cursor_capture,
                 draw_border=self._draw_border,
+                on_frame=self._forward_frame,
             )
             if hwnd is not None:
                 new_cap._hwnd = hwnd
@@ -334,6 +357,7 @@ class AutoFollowWindowCapture(BaseCapture):
                 monitor_index=self._fallback_mon,
                 cursor_capture=self._cursor_capture,
                 draw_border=self._draw_border,
+                on_frame=self._forward_frame,
             )
 
         with self._lock:
@@ -375,6 +399,7 @@ class AutoFollowWindowCapture(BaseCapture):
 
     def stop(self) -> None:
         self._running = False
+        self._on_frame = None
         with self._lock:
             cap = self._active_cap
             self._active_cap = None
@@ -389,7 +414,10 @@ class DXGICapture(BaseCapture):
         import dxcam
 
         self._monitor_rect = _get_monitor_rect_1based(monitor_index_0based + 1)
-        self._cam = dxcam.create(output_idx=monitor_index_0based, output_color="BGR")
+        try:
+            self._cam = dxcam.create(output_idx=monitor_index_0based, output_color="BGRA")
+        except Exception:
+            self._cam = dxcam.create(output_idx=monitor_index_0based, output_color="BGR")
         self._cam.start(target_fps=target_fps, video_mode=True)
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
@@ -412,6 +440,7 @@ def create_capture(
     target_fps: int = 60,
     cursor_capture: bool = False,
     draw_border: bool = False,
+    on_frame=None,
 ) -> BaseCapture:
     """Create a capture source (`wgc_monitor`, `wgc_active`, `wgc_window`/`wgc`, or `dxgi`)."""
     mode = mode.lower().strip()
@@ -420,6 +449,7 @@ def create_capture(
             fallback_monitor_index=monitor_index,
             cursor_capture=cursor_capture,
             draw_border=draw_border,
+            on_frame=on_frame,
         )
     if mode in ("wgc", "wgc_window", "wgc_monitor"):
         use_win = window_name if (mode != "wgc_monitor" and window_name) else None
@@ -428,6 +458,7 @@ def create_capture(
             monitor_index=monitor_index,
             cursor_capture=cursor_capture,
             draw_border=draw_border,
+            on_frame=on_frame,
         )
     if mode == "dxgi":
         dxgi_idx = max(0, monitor_index - 1) if monitor_index >= 1 else 0

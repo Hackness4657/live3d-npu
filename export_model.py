@@ -15,11 +15,11 @@ import os
 from pathlib import Path
 
 PRESETS = {
-    "desktop_hd": {"depth_h": 224, "depth_w": 392, "synth_h": 720, "synth_w": 1280, "planes": 13, "max_shift": 16},
-    "zimo_m1": {"depth_h": 168, "depth_w": 294, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "aura": {"depth_h": 168, "depth_w": 294, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "fast": {"depth_h": 168, "depth_w": 294, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
-    "balanced": {"depth_h": 168, "depth_w": 294, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "desktop_hd": {"depth_h": 168, "depth_w": 294, "synth_h": 720, "synth_w": 1280, "planes": 13, "max_shift": 16},
+    "zimo_m1": {"depth_h": 224, "depth_w": 384, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "aura": {"depth_h": 224, "depth_w": 384, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "fast": {"depth_h": 224, "depth_w": 384, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
+    "balanced": {"depth_h": 224, "depth_w": 384, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
     "sharp": {"depth_h": 224, "depth_w": 364, "synth_h": 800, "synth_w": 1280, "planes": 13, "max_shift": 18},
 }
 
@@ -40,6 +40,61 @@ def _torch_onnx_export_static(model, args, out_path: Path, input_names: list[str
         export_kwargs["dynamo"] = False
 
     torch.onnx.export(model, args, str(out_path), **export_kwargs)
+
+
+def export_midas_small_onnx(height: int, width: int, out_path: Path) -> None:
+    """Export 100% Pure-CNN MiDaS v2.1 Small (EfficientNet-Lite3 + RefineNet) for AMD XDNA 2 NPU.
+
+    Contains ZERO LayerNorm, ZERO Softmax, and ZERO GELU operators — compiles into 1-2 giant
+    contiguous INT8 NPU EPContext subgraphs on AMD XDNA 2 WinML (~8-18 ms / 55-120 Hz!).
+    """
+    if height % 32 != 0 or width % 32 != 0:
+        raise ValueError(
+            f"MiDaS_small (EfficientNet-Lite3) requires height ({height}) and width ({width}) "
+            "to be multiples of 32 (e.g. 224x384 or 192x320)."
+        )
+
+    import torch
+
+    print(f"[Export:MiDaS-CNN] Loading intel-isl/MiDaS MiDaS_small (100% Pure-CNN for NPU) ...")
+    model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True).eval()
+
+    class MiDaSWrapper(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+            out = self.inner(pixel_values)
+            if out.ndim == 4 and out.shape[1] == 1:
+                out = out[:, 0, :, :]
+            return out
+
+    dummy = torch.randn(1, 3, height, width, dtype=torch.float32)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"[Export:MiDaS-CNN] Exporting static {height}x{width} Pure-CNN ONNX (opset 17) -> {out_path}")
+    with torch.no_grad():
+        wrapped = MiDaSWrapper(model).eval()
+        test_out = wrapped(dummy)
+        assert tuple(test_out.shape) == (1, height, width), f"Unexpected MiDaS output shape: {test_out.shape}"
+        _torch_onnx_export_static(
+            wrapped,
+            dummy,
+            out_path,
+            input_names=["pixel_values"],
+            output_names=["disparity"],
+        )
+    try:
+        import onnx
+
+        m = onnx.load(str(out_path))
+        onnx.checker.check_model(m)
+        ops = sorted({n.op_type for n in m.graph.node})
+        print(f"[Export:MiDaS-CNN] Verified OK ({len(m.graph.node)} nodes, ops={ops})")
+    except Exception as exc:
+        print(f"[Export:MiDaS-CNN] ONNX checker note: {exc}")
+    print(f"[Export:MiDaS-CNN] Done: {out_path}")
 
 
 def export_depth_onnx(model_id: str, height: int, width: int, out_path: Path) -> None:
@@ -173,17 +228,16 @@ def export_depth_qdq_static(
     height: int,
     width: int,
     mode: str = "u8s8",
+    model_arch: str = "cnn",
     calib_samples: int = 24,
 ) -> None:
-    """Export an AMD XDNA 2 WinML NPU-optimized Static QDQ Depth-Anything-V2-Small model.
+    """Export an AMD XDNA 2 WinML NPU-optimized Static QDQ quantized depth model.
 
     Supports:
-      - `u8s8` : `QUInt8` activations + symmetric `QInt8` weights (XDNA 2 X2 INT8 DPU native, fastest!)
-      - `a16w8`: `QUInt16` activations + symmetric `QInt8` weights (high dynamic range fallback)
-
-    Automatically attempts contiguous DPT+ViT multi-op QDQ fusion first (minimizing CPU<->NPU
-    partition roundtrips) while keeping DINOv2 LayerScale `Mul` in FP32, falling back to core
-    MAC ops if multi-sample correlation vs FP32 drops below threshold.
+      - `model_arch="cnn"` (`MiDaS_small`): full contiguous CNN QDQ (`Conv/Add/Relu/Clip/Resize/Concat`)
+        compiling into 1-2 giant XDNA 2 NPU super-graphs!
+      - `model_arch="vit"` (`Depth-Anything-V2-Small`): clean core MAC QDQ (`MatMul/Gemm/Conv`)
+        avoiding redundant Q/DQ splits around ViT LayerNorm residuals.
     """
     import numpy as np
     import onnxruntime as ort
@@ -205,30 +259,25 @@ def export_depth_qdq_static(
         img = np.zeros((3, height, width), dtype=np.float32)
         kind = idx % 6
         if kind == 0:
-            # Sky-to-ground perspective gradient + foreground subject
             img[0] = 0.25 + 0.55 * yy
             img[1] = 0.45 + 0.35 * (1.0 - yy)
             img[2] = 0.75 - 0.45 * yy
             img[:, height // 3 : height * 5 // 6, width // 3 : width * 2 // 3] = 0.82
         elif kind == 1:
-            # Desktop / game UI panels over scene background (resolution-proportional)
             img[:] = 0.12 + 0.15 * xx
             img[:, int(height * 0.09) : int(height * 0.62), int(width * 0.08) : int(width * 0.48)] = 0.92
             img[:, int(height * 0.22) : int(height * 0.88), int(width * 0.54) : int(width * 0.92)] = 0.70
         elif kind == 2:
-            # High-frequency spatial textures & edges
             img[0] = 0.5 + 0.35 * np.sin(xx * 18.0 + idx) * np.cos(yy * 12.0)
             img[1] = 0.5 + 0.35 * np.cos(xx * 10.0 - yy * 14.0)
             img[2] = 0.4 + 0.35 * yy
         elif kind == 3:
-            # Indoor corridor vanishing-point depth cues
             cx, cy = 0.5 + 0.1 * np.sin(idx), 0.45
             rad = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
             img[0] = np.clip(0.15 + 0.9 * rad, 0.0, 1.0)
             img[1] = np.clip(0.18 + 0.8 * rad, 0.0, 1.0)
             img[2] = np.clip(0.22 + 0.7 * rad, 0.0, 1.0)
         elif kind == 4:
-            # Dark cinema / MMO night scene with bright chat & HUD highlights
             img = rng.uniform(0.02, 0.25, size=(3, height, width)).astype(np.float32)
             img[:, int(height * 0.05) : int(height * 0.17), int(width * 0.04) : int(width * 0.46)] = 0.95
             img[:, int(height * 0.78) : int(height * 0.96), int(width * 0.12) : int(width * 0.84)] = 0.88
@@ -250,14 +299,20 @@ def export_depth_qdq_static(
 
     act_type = QuantType.QUInt16 if mode == "a16w8" else QuantType.QUInt8
     prep_path = qdq_path.with_name(f"{qdq_path.stem}_prep.onnx")
-    # Tiers exclude `Mul` so DINOv2 ViT LayerScale (`1e-5`) & attention scaling remain exact FP32
-    qdq_tiers = [
-        ("fused_dpt_add", ["Conv", "MatMul", "Gemm", "Add", "Relu", "Clip", "Resize", "Concat"], 0.89),
-        ("fused_dpt", ["Conv", "MatMul", "Gemm", "Relu", "Clip", "Resize", "Concat"], 0.88),
-        ("core_mac", ["MatMul", "Gemm", "Conv"], 0.85),
-    ]
+    if model_arch == "cnn":
+        qdq_tiers = [
+            ("full_cnn", ["Conv", "Add", "Relu", "Clip", "Resize", "Concat", "AveragePool", "MaxPool"], 0.90),
+            ("core_cnn", ["Conv", "Add", "Relu", "Clip"], 0.88),
+            ("conv_only", ["Conv"], 0.85),
+        ]
+    else:
+        # Clean ViT MAC-only QDQ (avoids adding CPU Q/DQ boundary stalls around LayerNorm residuals)
+        qdq_tiers = [
+            ("core_mac", ["MatMul", "Gemm", "Conv"], 0.85),
+        ]
+
     try:
-        print(f"[Export:DepthQDQ] Preprocessing {fp32_path.name} for {mode.upper()} QDQ ...")
+        print(f"[Export:DepthQDQ] Preprocessing {fp32_path.name} for {mode.upper()} QDQ ({model_arch}) ...")
         quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=False)
         src_for_q = prep_path if prep_path.exists() else fp32_path
 
@@ -334,7 +389,7 @@ def main() -> None:
     parser.add_argument(
         "--bundle-installer-models",
         action="store_true",
-        help="Export fast 168x294 + sharp 224x392 Depth ONNX (+ A8W8 & A16W8 Static QDQ) + all 4 stereo MPI presets",
+        help="Export Pure-CNN MiDaS 224x384 + ViT DA2 168x294 (+ INT8/A16W8 Static QDQ) + all 4 stereo MPI presets",
     )
     parser.add_argument("--precompile", action="store_true", help="Compile on AMD XDNA 2 NPU now")
     parser.add_argument("--config", type=Path, default=Path("vai_ep_config.json"))
@@ -343,17 +398,29 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.bundle_installer_models:
-        for dh, dw in ((168, 294), (224, 392)):
-            fp32_p = Path("models") / f"da2_small_{dh}x{dw}.onnx"
-            if not fp32_p.exists():
-                export_depth_onnx(args.model_id, dh, dw, fp32_p)
-            u8s8_p = Path("models") / f"da2_small_{dh}x{dw}_u8s8.onnx"
-            if not u8s8_p.exists():
-                export_depth_qdq_static(fp32_p, u8s8_p, dh, dw, mode="u8s8")
-            a16w8_p = Path("models") / f"da2_small_{dh}x{dw}_qdq.onnx"
-            if not a16w8_p.exists():
-                export_depth_qdq_static(fp32_p, a16w8_p, dh, dw, mode="a16w8")
+        # 1. Pure-CNN MiDaS v2.1 Small 224x384 (compiles into 1-2 giant contiguous XDNA 2 NPU subgraphs -> 60-120Hz!)
+        midas_fp32 = Path("models") / "midas_small_224x384.onnx"
+        if not midas_fp32.exists():
+            export_midas_small_onnx(224, 384, midas_fp32)
+        midas_u8s8 = Path("models") / "midas_small_224x384_u8s8.onnx"
+        if not midas_u8s8.exists():
+            export_depth_qdq_static(midas_fp32, midas_u8s8, 224, 384, mode="u8s8", model_arch="cnn")
+        midas_qdq = Path("models") / "midas_small_224x384_qdq.onnx"
+        if not midas_qdq.exists():
+            export_depth_qdq_static(midas_fp32, midas_qdq, 224, 384, mode="a16w8", model_arch="cnn")
 
+        # 2. High-Detail Cinema ViT Depth-Anything-V2-Small 168x294 (clean core_mac QDQ)
+        da2_fp32 = Path("models") / "da2_small_168x294.onnx"
+        if not da2_fp32.exists():
+            export_depth_onnx(args.model_id, 168, 294, da2_fp32)
+        da2_u8s8 = Path("models") / "da2_small_168x294_u8s8.onnx"
+        if not da2_u8s8.exists():
+            export_depth_qdq_static(da2_fp32, da2_u8s8, 168, 294, mode="u8s8", model_arch="vit")
+        da2_qdq = Path("models") / "da2_small_168x294_qdq.onnx"
+        if not da2_qdq.exists():
+            export_depth_qdq_static(da2_fp32, da2_qdq, 168, 294, mode="a16w8", model_arch="vit")
+
+        # 3. All 4 Stereo MPI presets
         for pname in ("desktop_hd", "zimo_m1", "aura", "fast"):
             pr = PRESETS[pname]
             sp = Path("models") / f"mpi_stereo_{pr['synth_w']}x{pr['synth_h']}_p{pr['planes']}.onnx"

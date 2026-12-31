@@ -83,6 +83,15 @@ def _configure_win32_api() -> None:
         wintypes.DWORD,
     ]
     gdi32.StretchDIBits.restype = ctypes.c_int
+    gdi32.SetDIBitsToDevice.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int, ctypes.c_int, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT,
+        wintypes.LPCVOID,
+        wintypes.LPCVOID,
+        wintypes.UINT,
+    ]
+    gdi32.SetDIBitsToDevice.restype = ctypes.c_int
 
     # --- user32 ---
     user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -688,14 +697,12 @@ class Win32BorderlessPresenter:
             self.user32.DispatchMessageW(ctypes.byref(self._msg))
         return not self.closed
 
-    def present(self, bgr_uint8: np.ndarray) -> None:
-        """Blit BGR uint8 image to window using native GDI StretchDIBits (0% GPU compute).
+    def present(self, img_uint8: np.ndarray) -> None:
+        """Blit 32-bit BGRA or 24-bit BGR uint8 image to window using native Win32 GDI (0% GPU).
 
-        When `bgr_uint8` already matches the window client resolution (e.g. 3840x2160 Native 4K
-        Half-SBS), performs a direct 1:1 zero-copy unscaled GDI blit. When resolutions differ
-        (e.g. Fast FHD preset, Pure-NPU MPI preset, or Windowed Preview), performs fast AVX2
-        bilinear scaling (`cv2.INTER_LINEAR`) into a reusable buffer to avoid GDI `COLORONCOLOR`
-        nearest-neighbor pixel blockiness.
+        When `img_uint8` is 32-bit `BGRA` (`shape[2] == 4`) and matches the window client size
+        (e.g. 3840x2160 Native 4K Half-SBS), `SetDIBitsToDevice` transfers directly into the DWM
+        32bpp surface with zero 24->32bpp pixel unpacking and zero stride padding!
         """
         if self.closed:
             return
@@ -703,39 +710,49 @@ class Win32BorderlessPresenter:
         dst_w = max(1, self._rect.right - self._rect.left)
         dst_h = max(1, self._rect.bottom - self._rect.top)
 
-        src_h, src_w, _ = bgr_uint8.shape
+        src_h, src_w, channels = img_uint8.shape
         if src_w != dst_w or src_h != dst_h:
             import cv2
 
             scaled = getattr(self, "_scaled_buf", None)
-            if scaled is None or scaled.shape[0] != dst_h or scaled.shape[1] != dst_w:
-                scaled = np.empty((dst_h, dst_w, 3), dtype=np.uint8)
+            if (
+                scaled is None
+                or scaled.shape[0] != dst_h
+                or scaled.shape[1] != dst_w
+                or scaled.shape[2] != channels
+            ):
+                scaled = np.empty((dst_h, dst_w, channels), dtype=np.uint8)
                 self._scaled_buf = scaled
-            cv2.resize(bgr_uint8, (dst_w, dst_h), dst=scaled, interpolation=cv2.INTER_LINEAR)
-            bgr_uint8 = scaled
+            cv2.resize(img_uint8, (dst_w, dst_h), dst=scaled, interpolation=cv2.INTER_LINEAR)
+            img_uint8 = scaled
             src_h, src_w = dst_h, dst_w
 
-        stride = src_w * 3
-        if stride % 4 != 0:
-            pad = 4 - (stride % 4)
-            padded = np.pad(bgr_uint8.reshape(src_h, stride), ((0, 0), (0, pad)), mode="constant")
-            buf = np.ascontiguousarray(padded)
+        if channels == 4:
+            # 32-bit BGRA rows are always 4-byte aligned and match Windows DWM native format
+            buf = img_uint8 if img_uint8.flags.c_contiguous else np.ascontiguousarray(img_uint8)
+            self._bmi.biBitCount = 32
         else:
-            buf = np.ascontiguousarray(bgr_uint8)
+            stride = src_w * 3
+            if stride % 4 != 0:
+                pad = 4 - (stride % 4)
+                padded = np.pad(img_uint8.reshape(src_h, stride), ((0, 0), (0, pad)), mode="constant")
+                buf = np.ascontiguousarray(padded)
+            else:
+                buf = img_uint8 if img_uint8.flags.c_contiguous else np.ascontiguousarray(img_uint8)
+            self._bmi.biBitCount = 24
 
         self._bmi.biWidth = src_w
         self._bmi.biHeight = -src_h  # negative height = top-down DIB
+        self._bmi.biSizeImage = src_w * src_h * (4 if channels == 4 else 3)
 
-        SRCCOPY = 0x00CC0020
         DIB_RGB_COLORS = 0
-        self.gdi32.StretchDIBits(
+        self.gdi32.SetDIBitsToDevice(
             self.hdc,
-            0, 0, dst_w, dst_h,
             0, 0, src_w, src_h,
+            0, 0, 0, src_h,
             ctypes.c_void_p(buf.ctypes.data),
             ctypes.byref(self._bmi),
             DIB_RGB_COLORS,
-            SRCCOPY,
         )
 
     def close(self) -> None:
