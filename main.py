@@ -186,8 +186,11 @@ def _run_self_test() -> int:
     tp = Live3DParams()
     tp.apply_profile("cinema")
     rng = np.random.default_rng(42)
-    yy = np.linspace(0.0, 1.0, 140, dtype=np.float32)[:, None]
-    xx = np.linspace(0.0, 1.0, 252, dtype=np.float32)[None, :]
+    yy, xx = np.meshgrid(
+        np.linspace(0.0, 1.0, 140, dtype=np.float32),
+        np.linspace(0.0, 1.0, 252, dtype=np.float32),
+        indexing="ij",
+    )
     base_disp = np.clip(0.20 + 0.65 * yy + 0.12 * np.sin(xx * 6.0), 0.05, 0.95).astype(np.float32)
     base_rgb = np.stack(
         [
