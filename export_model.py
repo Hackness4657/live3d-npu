@@ -16,10 +16,10 @@ from pathlib import Path
 
 PRESETS = {
     "desktop_hd": {"depth_h": 168, "depth_w": 294, "synth_h": 720, "synth_w": 1280, "planes": 13, "max_shift": 16},
-    "zimo_m1": {"depth_h": 224, "depth_w": 384, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "aura": {"depth_h": 224, "depth_w": 384, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "fast": {"depth_h": 224, "depth_w": 384, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
-    "balanced": {"depth_h": 224, "depth_w": 384, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "zimo_m1": {"depth_h": 140, "depth_w": 252, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "aura": {"depth_h": 140, "depth_w": 252, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "fast": {"depth_h": 140, "depth_w": 252, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
+    "balanced": {"depth_h": 140, "depth_w": 252, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
     "sharp": {"depth_h": 224, "depth_w": 364, "synth_h": 800, "synth_w": 1280, "planes": 13, "max_shift": 18},
 }
 
@@ -411,29 +411,21 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.bundle_installer_models:
-        # 1. Pure-CNN MiDaS v2.1 Small 224x384 (compiles into 1-2 giant contiguous XDNA 2 NPU subgraphs -> 60-120Hz!)
-        midas_fp32 = Path("models") / "midas_small_224x384.onnx"
-        if not midas_fp32.exists():
-            export_midas_small_onnx(224, 384, midas_fp32)
-        midas_u8s8 = Path("models") / "midas_small_224x384_u8s8.onnx"
-        if not midas_u8s8.exists():
-            export_depth_qdq_static(midas_fp32, midas_u8s8, 224, 384, mode="u8s8", model_arch="cnn")
-        midas_qdq = Path("models") / "midas_small_224x384_qdq.onnx"
-        if not midas_qdq.exists():
-            export_depth_qdq_static(midas_fp32, midas_qdq, 224, 384, mode="a16w8", model_arch="cnn")
+        # Proven AMD XDNA 2 WinML NPU-native Depth-Anything-V2-Small models (clean MatMul/Gemm/Conv QDQ):
+        #   - 140x252 (10x18 = 180 ViT tokens -> 6.2x fewer attention FLOPs than 224x392, fastest NPU Hz!)
+        #   - 168x294 (12x21 = 252 ViT tokens -> high-detail Cinema / Desktop option)
+        for dh, dw in ((140, 252), (168, 294)):
+            fp32_p = Path("models") / f"da2_small_{dh}x{dw}.onnx"
+            if not fp32_p.exists():
+                export_depth_onnx(args.model_id, dh, dw, fp32_p)
+            u8s8_p = Path("models") / f"da2_small_{dh}x{dw}_u8s8.onnx"
+            if not u8s8_p.exists():
+                export_depth_qdq_static(fp32_p, u8s8_p, dh, dw, mode="u8s8", model_arch="vit")
+            a16w8_p = Path("models") / f"da2_small_{dh}x{dw}_qdq.onnx"
+            if not a16w8_p.exists():
+                export_depth_qdq_static(fp32_p, a16w8_p, dh, dw, mode="a16w8", model_arch="vit")
 
-        # 2. High-Detail Cinema ViT Depth-Anything-V2-Small 168x294 (clean core_mac QDQ)
-        da2_fp32 = Path("models") / "da2_small_168x294.onnx"
-        if not da2_fp32.exists():
-            export_depth_onnx(args.model_id, 168, 294, da2_fp32)
-        da2_u8s8 = Path("models") / "da2_small_168x294_u8s8.onnx"
-        if not da2_u8s8.exists():
-            export_depth_qdq_static(da2_fp32, da2_u8s8, 168, 294, mode="u8s8", model_arch="vit")
-        da2_qdq = Path("models") / "da2_small_168x294_qdq.onnx"
-        if not da2_qdq.exists():
-            export_depth_qdq_static(da2_fp32, da2_qdq, 168, 294, mode="a16w8", model_arch="vit")
-
-        # 3. All 4 Stereo MPI presets
+        # All 4 Stereo MPI presets
         for pname in ("desktop_hd", "zimo_m1", "aura", "fast"):
             pr = PRESETS[pname]
             sp = Path("models") / f"mpi_stereo_{pr['synth_w']}x{pr['synth_h']}_p{pr['planes']}.onnx"

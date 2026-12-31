@@ -144,18 +144,18 @@ def _run_self_test() -> int:
 
     print("[SelfTest] CustomTkinter OK.")
 
-    midas_p = get_data_path("models/midas_small_224x384.onnx")
-    midas_u8 = get_data_path("models/midas_small_224x384_u8s8.onnx")
-    da2_p = get_data_path("models/da2_small_168x294.onnx")
+    da2_fast_p = get_data_path("models/da2_small_140x252.onnx")
+    da2_fast_u8 = get_data_path("models/da2_small_140x252_u8s8.onnx")
+    da2_hd_p = get_data_path("models/da2_small_168x294.onnx")
     stereo_p = get_data_path("models/mpi_stereo_960x540_p13.onnx")
-    print(f"[SelfTest] Pure-CNN MiDaS 224x384 exists={midas_p.exists()} (INT8 u8s8={midas_u8.exists()})")
-    print(f"[SelfTest] ViT DA2 168x294 exists={da2_p.exists()} | Stereo ONNX exists={stereo_p.exists()}")
-    if midas_p.exists() and stereo_p.exists():
+    print(f"[SelfTest] XDNA2-Proven DA2 140x252 exists={da2_fast_p.exists()} (INT8 u8s8={da2_fast_u8.exists()})")
+    print(f"[SelfTest] DA2 168x294 exists={da2_hd_p.exists()} | Stereo ONNX exists={stereo_p.exists()}")
+    if da2_fast_p.exists() and stereo_p.exists():
         import numpy as np
 
-        sess_d = ort.InferenceSession(str(midas_p), providers=["CPUExecutionProvider"])
+        sess_d = ort.InferenceSession(str(da2_fast_p), providers=["CPUExecutionProvider"])
         sess_s = ort.InferenceSession(str(stereo_p), providers=["CPUExecutionProvider"])
-        out_d = sess_d.run(None, {"pixel_values": np.zeros((1, 3, 224, 384), dtype=np.float32)})[0]
+        out_d = sess_d.run(None, {"pixel_values": np.zeros((1, 3, 140, 252), dtype=np.float32)})[0]
         s_disp_shape = [int(x) for x in sess_s.get_inputs()[1].shape]
         out_s = sess_s.run(
             None,
@@ -164,9 +164,9 @@ def _run_self_test() -> int:
                 "disp_lo": np.full(s_disp_shape, 0.5, dtype=np.float32),
             },
         )[0]
-        assert out_d.squeeze().shape == (224, 384), f"Unexpected MiDaS 224x384 shape: {out_d.shape}"
+        assert out_d.squeeze().shape == (140, 252), f"Unexpected DA2 140x252 shape: {out_d.shape}"
         assert out_s.shape == (1, 3, 540, 1920), f"Unexpected stereo shape: {out_s.shape}"
-        print("[SelfTest] Bundled Pure-CNN MiDaS 224x384 + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
+        print("[SelfTest] Bundled DA2 140x252 + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
 
     import time
     import numpy as np
@@ -174,18 +174,18 @@ def _run_self_test() -> int:
 
     assert _sanitize_osd_text("🖥️ Windows 3D 桌面") == "Windows 3D 桌面", "Emoji/VS16 sanitize failed"
 
-    # Verify Direct-4K 32-bit BGRA Half-SBS single-pass CV_16SC2 remap (3840x2160x4 -> 3840x2160x4!)
+    # Verify Direct-4K 32-bit BGRA Half-SBS 100% C++ OpenCV AVX2 CV_16SC2 remap
     src_4k_bgra = np.zeros((2160, 3840, 4), dtype=np.uint8)
     src_4k_bgra[:, :, 3] = 255
-    disp_224 = np.full((224, 384), 0.65, dtype=np.float32)
+    disp_140 = np.full((140, 252), 0.65, dtype=np.float32)
     fast_synth = FastZeroGPUStereoSynthesizer(2160, 1920, channels=4)
-    fast_out = fast_synth.synthesize_bgr(src_4k_bgra, disp_224, output_mode="half_sbs")
+    fast_out = fast_synth.synthesize_bgr(src_4k_bgra, disp_140, output_mode="half_sbs")
     t_s0 = time.perf_counter()
     for _ in range(5):
-        fast_out = fast_synth.synthesize_bgr(src_4k_bgra, disp_224, output_mode="half_sbs")
+        fast_out = fast_synth.synthesize_bgr(src_4k_bgra, disp_140, output_mode="half_sbs")
     avg_4k_ms = ((time.perf_counter() - t_s0) * 1000.0) / 5.0
     assert fast_out.shape == (2160, 3840, 4), f"Unexpected Direct-4K BGRA stereo shape: {fast_out.shape}"
-    print(f"[SelfTest] Direct-4K BGRA (3840x2160x4) CV_16SC2 Stereo OK! (runner avg={avg_4k_ms:.1f} ms)")
+    print(f"[SelfTest] Direct-4K BGRA (3840x2160x4) Pure-C++ AVX2 Stereo OK! (runner avg={avg_4k_ms:.1f} ms)")
 
     if sys.platform == "win32":
         from live3d.win32_display import Win32BorderlessPresenter, list_monitors
@@ -243,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inference backend: npu (Auto AMD/Intel NPU), amd_npu, intel_npu, or cpu",
     )
     p.add_argument("--profile", choices=["desktop", "cinema", "gaming"], default="desktop")
-    p.add_argument("--depth-model", type=Path, default=Path("models/midas_small_224x384.onnx"))
+    p.add_argument("--depth-model", type=Path, default=Path("models/da2_small_140x252.onnx"))
     p.add_argument("--stereo-model", type=Path, default=Path("models/mpi_stereo_960x540_p13.onnx"))
     p.add_argument("--output-mode", choices=["half_sbs", "full_sbs", "anaglyph"], default="half_sbs")
     p.add_argument("--osd-mode", choices=["toast", "always", "off"], default="toast")

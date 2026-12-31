@@ -1056,12 +1056,12 @@ def _run_amd_probe_subprocess(spec: Dict[str, Any], timeout_sec: float = 120.0) 
 
 
 def _build_fast_cpu_session(ort, model_path: Path, reason: str = ""):
-    """Build an optimized multi-threaded 0%-GPU CPU fallback session (AVX-512 / Zen 5 tuned)."""
+    """Build a bounded multi-threaded 0%-GPU CPU fallback session (never starves 60FPS stereo)."""
     so = ort.SessionOptions()
     so.log_severity_level = 2
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     cpu_cnt = os.cpu_count() or 8
-    so.intra_op_num_threads = min(12, max(4, cpu_cnt // 2))
+    so.intra_op_num_threads = min(4, max(2, cpu_cnt // 4))
     so.inter_op_num_threads = 1
     so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     sess = ort.InferenceSession(
@@ -1098,8 +1098,8 @@ def _build_amd_npu_session(
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Fresh v230 cache key so Pure-CNN MiDaS 224x384 & cleaned ViT QDQ models are benchmark-selected
-    v230_key = f"{cache_key}_v230"
+    # Fresh v231 cache key so fast 140x252 & 168x294 clean MAC QDQ models are benchmark-selected
+    v230_key = f"{cache_key}_v231"
     meta_path = cache_dir / f"{v230_key}_probe.meta.json"
 
     # Candidate model priority for AMD XDNA 2 WinML Store EP (`2.1000.81.0` / `1.8.80.0`):

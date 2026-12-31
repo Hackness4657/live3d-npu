@@ -72,9 +72,9 @@ TEXT_MUTED = "#94A3B8"
 # Quality preset -> relative model path
 QUALITY_MODEL_MAP: Dict[str, Tuple[str, str]] = {
     "desktop_hd": ("models/da2_small_168x294.onnx", "models/mpi_stereo_1280x720_p13.onnx"),
-    "zimo_m1": ("models/midas_small_224x384.onnx", "models/mpi_stereo_960x540_p13.onnx"),
-    "aura": ("models/midas_small_224x384.onnx", "models/mpi_stereo_960x600_p13.onnx"),
-    "fast": ("models/midas_small_224x384.onnx", "models/mpi_stereo_640x360_p11.onnx"),
+    "zimo_m1": ("models/da2_small_140x252.onnx", "models/mpi_stereo_960x540_p13.onnx"),
+    "aura": ("models/da2_small_140x252.onnx", "models/mpi_stereo_960x600_p13.onnx"),
+    "fast": ("models/da2_small_140x252.onnx", "models/mpi_stereo_640x360_p11.onnx"),
 }
 
 
@@ -89,11 +89,11 @@ def _model_status_badge(path_str: str) -> Tuple[str, str]:
 
     cache_dir = get_app_data_dir() / "npu_cache"
     ctx_beside = p.with_name(f"{p.stem}_ctx.onnx")
-    meta_v230 = cache_dir / f"{p.stem}_bf16_v230_probe.meta.json"
-    has_v230_ctx = cache_dir.exists() and any(cache_dir.glob(f"{p.stem}_bf16_v230*_ctx.onnx"))
+    meta_v231 = cache_dir / f"{p.stem}_bf16_v231_probe.meta.json"
+    has_v231_ctx = cache_dir.exists() and any(cache_dir.glob(f"{p.stem}_bf16_v231*_ctx.onnx"))
     ov_cache = cache_dir / "openvino_npu"
     has_ov_blob = ov_cache.exists() and any(ov_cache.glob("*.blob"))
-    if ctx_beside.exists() or meta_v230.exists() or has_v230_ctx or has_ov_blob:
+    if ctx_beside.exists() or meta_v231.exists() or has_v231_ctx or has_ov_blob:
         return (tr("model_precompiled"), SUCCESS)
     return (tr("model_ready"), ACCENT)
 
@@ -240,8 +240,8 @@ class Live3DConsumerApp(ctk.CTk):
         saved_s = s.get("stereo_model", default_s)
         inferred_q = self._infer_quality_key(saved_s)
         saved_d = s.get("depth_model", default_d)
-        if int(s.get("schema_version", 0) or 0) < 230:
-            # Seamlessly upgrade v2.1.x / v2.2.0 users to v2.3.0 Pure-CNN 60Hz NPU depth (or 168x294 ViT on desktop_hd)
+        if int(s.get("schema_version", 0) or 0) < 231:
+            # Seamlessly upgrade to proven AMD XDNA 2 NPU-native da2_small_140x252 / 168x294
             saved_d = QUALITY_MODEL_MAP.get(inferred_q, QUALITY_MODEL_MAP["zimo_m1"])[0]
             if self.live_params.scene_profile == "gaming":
                 self.live_params.depth_stride = 1
@@ -1249,7 +1249,7 @@ class Live3DConsumerApp(ctk.CTk):
         )
         save_settings(
             {
-                "schema_version": 230,
+                "schema_version": 231,
                 "language": self.lang_code_var.get(),
                 "scene_profile": self.live_params.scene_profile,
                 "capture_mode": self.cap_mode_var.get(),

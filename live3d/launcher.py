@@ -43,7 +43,7 @@ class RunConfig:
     windowed_preview: bool = False
     click_through: bool = False         # experimental single-screen click-through (default OFF)
     backend: str = "npu"                # "npu" (Auto AMD/Intel) | "amd_npu" | "intel_npu" | "cpu"
-    depth_model: Path = Path("models/midas_small_224x384.onnx")
+    depth_model: Path = Path("models/da2_small_140x252.onnx")
     stereo_model: Path = Path("models/mpi_stereo_960x540_p13.onnx")
     target_fps: int = 60
     params: Live3DParams = field(default_factory=Live3DParams)
