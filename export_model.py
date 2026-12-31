@@ -57,6 +57,9 @@ def export_midas_small_onnx(height: int, width: int, out_path: Path) -> None:
     import torch
 
     print(f"[Export:MiDaS-CNN] Loading intel-isl/MiDaS MiDaS_small (100% Pure-CNN for NPU) ...")
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn, *a, **kw: fn  # type: ignore[attr-defined]
+
     _orig_hub_load = torch.hub.load
 
     def _trusted_hub_load(*hub_args, **hub_kwargs):
