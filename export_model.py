@@ -52,8 +52,13 @@ def export_depth_onnx(model_id: str, height: int, width: int, out_path: Path) ->
     import torch
     from transformers import AutoModelForDepthEstimation
 
-    print(f"[Export:Depth] Loading {model_id} ...")
-    model = AutoModelForDepthEstimation.from_pretrained(model_id).eval()
+    print(f"[Export:Depth] Loading {model_id} (attn_implementation='eager' for AMD/Intel NPU) ...")
+    try:
+        model = AutoModelForDepthEstimation.from_pretrained(
+            model_id, attn_implementation="eager"
+        ).eval()
+    except TypeError:
+        model = AutoModelForDepthEstimation.from_pretrained(model_id).eval()
 
     class DepthWrapper(torch.nn.Module):
         def __init__(self, inner: torch.nn.Module) -> None:
@@ -67,13 +72,23 @@ def export_depth_onnx(model_id: str, height: int, width: int, out_path: Path) ->
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"[Export:Depth] Exporting static {height}x{width} ONNX (opset 17) -> {out_path}")
-    _torch_onnx_export_static(
-        DepthWrapper(model),
-        dummy,
-        out_path,
-        input_names=["pixel_values"],
-        output_names=["disparity"],
-    )
+    with torch.no_grad():
+        _torch_onnx_export_static(
+            DepthWrapper(model),
+            dummy,
+            out_path,
+            input_names=["pixel_values"],
+            output_names=["disparity"],
+        )
+    try:
+        import onnx
+
+        m = onnx.load(str(out_path))
+        onnx.checker.check_model(m)
+        ops = sorted({n.op_type for n in m.graph.node})
+        print(f"[Export:Depth] Verified OK ({len(m.graph.node)} nodes, ops={ops})")
+    except Exception as exc:
+        print(f"[Export:Depth] ONNX checker note: {exc}")
     print(f"[Export:Depth] Done: {out_path}")
 
 

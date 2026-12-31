@@ -117,8 +117,19 @@ def _run_self_test() -> int:
         assert out_s.shape == (1, 3, 540, 1920), f"Unexpected stereo shape: {out_s.shape}"
         print("[SelfTest] Bundled Depth + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
 
+    import numpy as np
+    from live3d.npu_pipeline import FastZeroGPUStereoSynthesizer
+
+    fast_synth = FastZeroGPUStereoSynthesizer(540, 960)
+    fast_out = fast_synth.synthesize_bgr(
+        np.zeros((540, 960, 3), dtype=np.uint8),
+        np.full((224, 392), 0.5, dtype=np.float32),
+        output_mode="half_sbs",
+    )
+    assert fast_out.shape == (540, 1920, 3), f"Unexpected fast stereo shape: {fast_out.shape}"
+    print("[SelfTest] FastZeroGPUStereoSynthesizer OK!")
+
     if sys.platform == "win32":
-        import numpy as np
         from live3d.win32_display import Win32BorderlessPresenter, list_monitors
 
         mons = list_monitors()
@@ -130,6 +141,16 @@ def _run_self_test() -> int:
         finally:
             pres.close()
         print("[SelfTest] Win32 64-bit GDI StretchDIBits presenter blit OK!")
+
+        pres_ct = Win32BorderlessPresenter(monitor=mons[0], windowed_preview=False, click_through=True)
+        try:
+            pres_ct.present(dummy_sbs)
+            pres_ct.poll_events()
+            ct_ok, ct_ex = pres_ct.verify_click_through_active()
+            assert ct_ok, f"Click-through verification failed (ExStyle=0x{ct_ex:08X})"
+            print(f"[SelfTest] Win32 Click-Through WindowFromPoint verified OK! (ExStyle=0x{ct_ex:08X})")
+        finally:
+            pres_ct.close()
 
     print("[SelfTest] ALL CHECKS PASSED.")
     return 0

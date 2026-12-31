@@ -573,6 +573,7 @@ class Live3DConsumerApp(ctk.CTk):
             variable=self.click_through_var,
             font=(font_name, 12),
             text_color=TEXT_MUTED,
+            command=self._on_click_through_toggle,
         ).pack(anchor="w", pady=3)
         ctk.CTkSwitch(
             sw_row,
@@ -582,6 +583,10 @@ class Live3DConsumerApp(ctk.CTk):
             text_color=TEXT_MUTED,
             command=self._sync_live_params,
         ).pack(anchor="w", pady=3)
+
+    def _on_click_through_toggle(self) -> None:
+        self._sync_live_params()
+        self._persist_settings()
 
     def _refresh_profile_buttons(self) -> None:
         cur = self.live_params.scene_profile
@@ -612,7 +617,6 @@ class Live3DConsumerApp(ctk.CTk):
         if preset == "zimo_m1":
             self.out_mode_var.set("half_sbs")
             self.windowed_var.set(False)
-            self.click_through_var.set(False)
             self.stereo_cursor_var.set(True)
             self._set_quality_preset("zimo_m1")
             for lbl in self.mon_labels:
@@ -622,7 +626,6 @@ class Live3DConsumerApp(ctk.CTk):
         elif preset == "aura":
             self.out_mode_var.set("full_sbs")
             self.windowed_var.set(False)
-            self.click_through_var.set(False)
             self.stereo_cursor_var.set(True)
             self._set_quality_preset("aura")
             for lbl in self.mon_labels:
@@ -756,6 +759,8 @@ class Live3DConsumerApp(ctk.CTk):
         self.sub_guard_var.set(p.subtitle_guard)
         self.osd_mode_var.set(p.osd_mode)
         self.cursor_cloak_var.set(p.cursor_cloak)
+        self.click_through_var.set(p.click_through)
+        self.stride_var.set(p.depth_stride >= 2)
         for lbl, var, fmt in self._slider_val_labels:
             try:
                 lbl.configure(text=fmt.format(float(var.get())))
@@ -776,6 +781,7 @@ class Live3DConsumerApp(ctk.CTk):
         p.osd_mode = self.osd_mode_var.get()
         p.stereo_cursor = bool(self.stereo_cursor_var.get())
         p.cursor_cloak = bool(self.cursor_cloak_var.get())
+        p.click_through = bool(self.click_through_var.get())
         p.output_mode = self.out_mode_var.get()
         p.depth_stride = 2 if self.stride_var.get() else 1
 
@@ -1157,7 +1163,7 @@ class Live3DConsumerApp(ctk.CTk):
                     tot_ms=d_ms + s_ms,
                     fps=fps,
                 )
-                color = SUCCESS
+                color = WARNING if "CPU Fallback" in prov else SUCCESS
             except Exception as exc:
                 msg = f"❌ {exc}"
                 color = DANGER

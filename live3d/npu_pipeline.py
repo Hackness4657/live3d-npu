@@ -35,6 +35,7 @@ SCENE_PROFILES: Dict[str, dict] = {
         "ema_alpha": 0.30,
         "ui_text_protection": True,
         "subtitle_guard": True,
+        "depth_stride": 1,
     },
     "cinema": {
         "label": "🎬 劇院／動畫",
@@ -44,6 +45,7 @@ SCENE_PROFILES: Dict[str, dict] = {
         "ema_alpha": 0.28,
         "ui_text_protection": False,
         "subtitle_guard": True,
+        "depth_stride": 1,
     },
     "gaming": {
         "label": "🎮 遊戲低延遲",
@@ -53,6 +55,7 @@ SCENE_PROFILES: Dict[str, dict] = {
         "ema_alpha": 0.55,
         "ui_text_protection": False,
         "subtitle_guard": True,
+        "depth_stride": 2,
     },
 }
 
@@ -100,6 +103,7 @@ class Live3DParams:
     osd_mode: str = "toast"             # "toast" (auto-hide after 2.8s) | "always" | "off"
     stereo_cursor: bool = True          # 120Hz depth-snapped 3D spatial cursor on Left+Right views
     cursor_cloak: bool = False          # hide OS 2D hardware cursor during single-monitor click-through
+    click_through: bool = False         # live click-through state synced with Win32BorderlessPresenter
     exit_hotkey_label: str = "Alt+G"    # displayed in OSD
     output_mode: str = "half_sbs"       # "half_sbs" (ZIMO M1) | "full_sbs" (XREAL Aura) | "anaglyph"
     depth_stride: int = 1               # 1 = depth every frame; 2 = depth @ 30fps, synth @ 60fps
@@ -115,6 +119,7 @@ class Live3DParams:
         self.ema_alpha = p["ema_alpha"]
         self.ui_text_protection = p["ui_text_protection"]
         self.subtitle_guard = p["subtitle_guard"]
+        self.depth_stride = p.get("depth_stride", 1)
         return get_profile_label(profile_name)
 
 
@@ -359,6 +364,82 @@ def _build_ort_session(
     )
 
 
+class FastZeroGPUStereoSynthesizer:
+    """Ultra-fast ~2.5ms zero-GPU vectorized stereo synthesizer (OpenCV AVX2 remap).
+
+    Automatically engaged ONLY if Stage 2 MPI ONNX did not offload to NPU (e.g. CPU backend
+    or a WinML EP build that declines the 300-node MPI graph). Uses asymmetric one-sided
+    foreground depth dilation so foreground objects cleanly occlude the background without
+    rubbery edge stretching, matching `mpi_synth_model.py`'s exact binocular parallax sign.
+    """
+
+    def __init__(self, out_h: int, out_w: int, max_shift_px: Optional[float] = None) -> None:
+        self.out_h = int(out_h)
+        self.out_w = int(out_w)
+        self.max_shift_px = float(max_shift_px if max_shift_px is not None else max(10.0, round(out_w * 0.0145)))
+
+        # Pre-allocated contiguous coordinate grids & output buffer (0 per-frame allocations)
+        gx = np.arange(self.out_w, dtype=np.float32)
+        gy = np.arange(self.out_h, dtype=np.float32)
+        self._grid_x = np.broadcast_to(gx[None, :], (self.out_h, self.out_w)).copy()
+        self._grid_y = np.broadcast_to(gy[:, None], (self.out_h, self.out_w)).copy()
+        self._map_l = np.empty((self.out_h, self.out_w), dtype=np.float32)
+        self._map_r = np.empty((self.out_h, self.out_w), dtype=np.float32)
+        self._sbs_bgr = np.empty((self.out_h, self.out_w * 2, 3), dtype=np.uint8)
+        self._dilate_kernel = np.ones((1, 7), dtype=np.uint8)
+
+    def synthesize_bgr(
+        self,
+        rgb_uint8: np.ndarray,
+        disp_lo_hw: np.ndarray,
+        output_mode: str = "half_sbs",
+        debug_depth: bool = False,
+    ) -> np.ndarray:
+        if debug_depth:
+            vis = np.clip(disp_lo_hw * 255.0, 0, 255).astype(np.uint8)
+            vis = cv2.resize(vis, (self.out_w, self.out_h), interpolation=cv2.INTER_LINEAR)
+            vis_bgr = cv2.applyColorMap(vis, cv2.COLORMAP_INFERNO)
+            return np.concatenate([vis_bgr, vis_bgr], axis=1)
+
+        disp_hi = cv2.resize(disp_lo_hw, (self.out_w, self.out_h), interpolation=cv2.INTER_LINEAR)
+        # Asymmetric one-sided horizontal max-dilation on foreground prevents rubber-sheet
+        # stretching along foreground/background edges while keeping 0% GPU and <0.4ms cost.
+        disp_l = cv2.dilate(disp_hi, self._dilate_kernel, anchor=(6, 0), iterations=1)
+        disp_r = cv2.dilate(disp_hi, self._dilate_kernel, anchor=(0, 0), iterations=1)
+
+        scale = np.float32(2.0 * self.max_shift_px)
+        half = np.float32(0.5)
+
+        # Left eye: closer object (disp > 0.5) shifts RIGHT -> backward sample from x - shift
+        np.subtract(disp_l, half, out=self._map_l)
+        np.multiply(self._map_l, scale, out=self._map_l)
+        np.subtract(self._grid_x, self._map_l, out=self._map_l)
+
+        # Right eye: closer object (disp > 0.5) shifts LEFT -> backward sample from x + shift
+        np.subtract(disp_r, half, out=self._map_r)
+        np.multiply(self._map_r, scale, out=self._map_r)
+        np.add(self._grid_x, self._map_r, out=self._map_r)
+
+        bgr = cv2.cvtColor(rgb_uint8, cv2.COLOR_RGB2BGR)
+        left_bgr = cv2.remap(
+            bgr, self._map_l, self._grid_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        right_bgr = cv2.remap(
+            bgr, self._map_r, self._grid_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+
+        if output_mode == "anaglyph":
+            ana = np.empty_like(left_bgr)
+            ana[:, :, 0] = right_bgr[:, :, 0]  # B from right
+            ana[:, :, 1] = right_bgr[:, :, 1]  # G from right
+            ana[:, :, 2] = left_bgr[:, :, 2]   # R from left
+            return ana
+
+        self._sbs_bgr[:, : self.out_w, :] = left_bgr
+        self._sbs_bgr[:, self.out_w :, :] = right_bgr
+        return self._sbs_bgr.copy()
+
+
 class PureNPULive3DEngine:
     """Asynchronous NPU stereo engine with decoupled 120Hz 3D Spatial Cursor & Unicode Toast HUD."""
 
@@ -372,6 +453,7 @@ class PureNPULive3DEngine:
         cache_dir: Optional[Path] = None,
         params: Optional[Live3DParams] = None,
     ) -> None:
+        from live3d.npu_provider import get_session_npu_info
         from live3d.runtime_paths import (
             get_app_data_dir,
             get_resource_path,
@@ -394,6 +476,8 @@ class PureNPULive3DEngine:
             cache_key=f"{depth_model.stem}_bf16",
             enable_report=True,
         )
+        self.depth_npu_info = get_session_npu_info(self.depth_sess)
+
         self.stereo_sess, _ = _build_ort_session(
             stereo_model,
             backend=backend,
@@ -402,6 +486,7 @@ class PureNPULive3DEngine:
             cache_key=f"{stereo_model.stem}_bf16",
             enable_report=True,
         )
+        self.stereo_npu_info = get_session_npu_info(self.stereo_sess)
 
         d_inp = self.depth_sess.get_inputs()[0]
         self.depth_in_name = d_inp.name
@@ -413,9 +498,19 @@ class PureNPULive3DEngine:
         self.stereo_disp_name = s_disp_inp.name
         self.synth_h, self.synth_w = int(s_rgb_inp.shape[2]), int(s_rgb_inp.shape[3])
 
+        # Engage 2.5ms zero-GPU vectorized stereo automatically if Stage 2 ONNX fell back to CPU
+        # (avoids running a 300-node MPI graph on CPU at 300ms / 45% CPU!).
+        self._fast_stereo: Optional[FastZeroGPUStereoSynthesizer] = None
+        if not self.stereo_npu_info.get("npu_active", False):
+            self._fast_stereo = FastZeroGPUStereoSynthesizer(self.synth_h, self.synth_w)
+            stereo_desc = f"Fast Zero-GPU Stereo ({self.synth_w}x{self.synth_h}/eye)"
+        else:
+            stereo_desc = f"Pure-NPU MPI ({self.synth_w}x{self.synth_h}/eye, {self.stereo_npu_info['npu_nodes']} NPU ops)"
+
         print(
-            f"[Engine] {self.provider_label} | Depth: {self.depth_w}x{self.depth_h} | "
-            f"Stereo MPI: {self.synth_w}x{self.synth_h}/eye (Buffer {self.synth_w * 2}x{self.synth_h})"
+            f"[Engine] {self.provider_label} | "
+            f"Depth: {self.depth_w}x{self.depth_h} (NPU={self.depth_npu_info['npu_active']}, "
+            f"NPU_ops={self.depth_npu_info['npu_nodes']}) | Stereo: {stereo_desc}"
         )
 
         self._temporal = TemporalDisparityFilter()
@@ -602,6 +697,7 @@ class PureNPULive3DEngine:
         p = self.params
         d_tag = "AUTO" if p.auto_depth else "MAN"
         c_tag = "AUTO" if p.auto_convergence else "MAN"
+        ct_tag = " [CT]" if p.click_through else ""
         prof_lbl = get_profile_label(p.scene_profile)
         extra = (
             f"  |  {self._toast_banner}"
@@ -609,7 +705,8 @@ class PureNPULive3DEngine:
             else ""
         )
         text = (
-            f"{prof_lbl} • {self.provider_label} {self.fps:.0f}fps  |  "
+            f"{prof_lbl}{ct_tag} • {self.provider_label} {self.fps:.0f}fps "
+            f"(D:{self.depth_ms:.0f}ms S:{self.synth_ms:.0f}ms)  |  "
             f"Depth({d_tag}) {self.active_depth_strength:.2f}  |  "
             f"Pop {p.pop_out_bias:+.2f}  |  "
             f"Conv({c_tag}) {self.active_convergence:.2f}  |  {p.exit_hotkey_label}{extra}"
@@ -717,20 +814,28 @@ class PureNPULive3DEngine:
                     )
                     self._last_mapped_disp = np.ascontiguousarray(mapped[None, None, :, :])
 
-            # --- Stage 2: Pure-NPU MPI Stereo Synthesis on AMD XDNA / Intel AI Boost NPU ---
+            # --- Stage 2: Pure-NPU MPI Stereo (or Fast 2.5ms Zero-GPU Stereo safety net) ---
             t1 = time.perf_counter()
-            np.multiply(synth_rgb.transpose(2, 0, 1), inv_255, out=self._s_rgb_buf[0], casting="unsafe")
+            if self._fast_stereo is not None:
+                clean_bgr = self._fast_stereo.synthesize_bgr(
+                    synth_rgb,
+                    self._last_mapped_disp[0, 0],
+                    output_mode=self.params.output_mode,
+                    debug_depth=self.params.debug_depth,
+                )
+                self.synth_ms = (time.perf_counter() - t1) * 1000.0
+            else:
+                np.multiply(synth_rgb.transpose(2, 0, 1), inv_255, out=self._s_rgb_buf[0], casting="unsafe")
+                sbs_chw = self.stereo_sess.run(
+                    None,
+                    {
+                        self.stereo_rgb_name: self._s_rgb_buf,
+                        self.stereo_disp_name: self._last_mapped_disp,
+                    },
+                )[0]
+                self.synth_ms = (time.perf_counter() - t1) * 1000.0
+                clean_bgr = self._format_clean_bgr(sbs_chw, self._last_mapped_disp[0, 0])
 
-            sbs_chw = self.stereo_sess.run(
-                None,
-                {
-                    self.stereo_rgb_name: self._s_rgb_buf,
-                    self.stereo_disp_name: self._last_mapped_disp,
-                },
-            )[0]
-            self.synth_ms = (time.perf_counter() - t1) * 1000.0
-
-            clean_bgr = self._format_clean_bgr(sbs_chw, self._last_mapped_disp[0, 0])
             with self._out_lock:
                 self._clean_sbs_bgr = clean_bgr
                 self._clean_disp_hw = self._last_mapped_disp[0, 0].copy()

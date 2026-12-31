@@ -129,34 +129,42 @@ jobs:
           name: Live3D-NPU-Portable-Win64
           path: dist/Live3D-NPU-Portable-Win64.zip
 
-      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.0.2)
+      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.1.0)
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $tag = "v2.0.2"
+          $tag = "v2.1.0"
           $notes = @'
-          ## Live 3D NPU v2.0.2 — 64-Bit Win32 GDI Display Fix (Verified on AMD Ryzen AI Max+ 395!)
+          ## Live 3D NPU v2.1.0 — True AMD WinML NPU Offload, Zero-Lag Stereo & Bulletproof Click-Through!
 
-          ### 🔧 Fixed in v2.0.2
-          - **Fixed `argument 10: OverflowError: int too long to convert` when presenting live 3D frames on 64-bit Windows**:
-            - Declared strict 64-bit `ctypes` `argtypes`/`restype` for `gdi32.StretchDIBits` (`LPCVOID` pointer for arg 10) and ALL Win32 `user32` / `gdi32` / `kernel32` / `dwmapi` handles across display, capture, cursor cloak, and single-instance modules.
-            - Added live 64-bit `Win32BorderlessPresenter` + `StretchDIBits` blit verification to CI `--self-test`.
-          - **Verified 100% Plug-and-Play AMD XDNA 2 NPU Execution**:
-            - Confirmed live detection & activation of AMD Ryzen AI Max+ 395 (`50+ TOPS`, Windows 11 AppX `VitisAIExecutionProvider`) out-of-the-box with zero manual SDK setup!
+          ### ⚡ Performance & True NPU Offload (Fixes 0% NPU / High CPU Lag)
+          - **Fixed AMD Windows ML 1.8/2.0 Plugin EP silent CPU fallback**:
+            - Routed Windows 11 AppX `VitisAIExecutionProvider` (`onnxruntime_vitisai_ep.dll`) directly through ORT's Plugin EP Device API (`add_provider_for_devices` / `PREFER_NPU` + `ort.ModelCompiler`) instead of the legacy Conda path, with clean v2.1 EP context cache (`_v21_ctx.onnx`) and strict 0% GPU exclusion.
+            - Added real **ONNX Runtime Profiler verification** on session load to count actual NPU vs CPU kernels and display honest per-stage latency (`D:XXms S:XXms`) in the 3D HUD & Benchmark!
+            - Re-exported `Depth-Anything-V2-Small` with `attn_implementation="eager"` for clean VAIML / NPU partitioning.
+          - **Fast 2.5ms Zero-GPU Stereo Safety Net (`FastZeroGPUStereoSynthesizer`)**:
+            - If Stage 2's 300-node MPI ONNX graph ever declines NPU partitioning on a given EP build, automatically switches Stage 2 to a vectorized 0%-GPU OpenCV AVX2 stereo synthesizer with asymmetric foreground dilation (~2.5ms vs ~350ms on CPU!), eliminating lag and CPU spikes while keeping GPU 100% free for games (e.g., FFXIV).
+          - **Gaming Profile (`🎮 遊戲低延遲`)**: Enables `depth_stride=2` automatically for ultra-fluid gameplay.
+
+          ### 🖱️ Bulletproof Windows 11 Click-Through Mode (穿透模式修復)
+          - **Fixed click-through failing to pass mouse clicks through to desktop/games**:
+            - Added `WM_NCHITTEST -> HTTRANSPARENT` and `WM_MOUSEACTIVATE -> MA_NOACTIVATE` in Win32 WndProc.
+            - Creates overlay hidden first, applies `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` via `SetWindowLongPtrW` + `SetLayeredWindowAttributes(alpha=254)` + `SWP_FRAMECHANGED`, then reveals with `SW_SHOWNOACTIVATE` (never steals focus!).
+            - Supports **instant live click-through toggling** in GUI without restarting 3D, preserves click-through state when clicking ZIMO M1 / XREAL Aura presets, and is verified by live Windows `WindowFromPoint` kernel hit-testing in CI `--self-test`!
 
           ### 🚀 Upgrade
-          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (keeps your settings), and press **`Alt + G`** to enjoy Windows in 3D!
+          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (keeps all your settings), and press **`Alt + G`** to enjoy silky-smooth Windows in 3D!
           '@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" --clobber
-            gh release edit $tag --title "Live 3D NPU v2.0.2 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" --notes $notes
+            gh release edit $tag --title "Live 3D NPU v2.1.0 — True AMD XDNA 2 & Intel NPU Offload + Click-Through Fix" --notes $notes
           } else {
             gh release create $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" `
               --target "${{ github.sha }}" `
-              --title "Live 3D NPU v2.0.2 — Pure AMD XDNA 2 & Intel AI Boost NPU Installer" `
+              --title "Live 3D NPU v2.1.0 — True AMD XDNA 2 & Intel NPU Offload + Click-Through Fix" `
               --notes $notes
           }

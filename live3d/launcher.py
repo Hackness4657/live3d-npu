@@ -101,8 +101,10 @@ def run_live_session(
     local_stop = stop_event or threading.Event()
     cursor_cloak = SystemCursorCloak()
 
+    params.click_through = bool(cfg.click_through)
+
     def _sync_cloak() -> None:
-        if cfg.click_through and not cfg.windowed_preview and params.cursor_cloak:
+        if params.click_through and not cfg.windowed_preview and params.cursor_cloak:
             cursor_cloak.enable()
         else:
             cursor_cloak.disable()
@@ -207,11 +209,22 @@ def run_live_session(
     last_seq: int = -1
     last_cursor: Optional[tuple[float, float]] = None
     last_toast_vis: bool = False
+    last_click_through: bool = bool(params.click_through)
     last_topmost_t: float = time.perf_counter()
 
     try:
         while not local_stop.is_set() and presenter.poll_events():
             t0 = time.perf_counter()
+
+            cur_ct = bool(params.click_through)
+            if cur_ct != last_click_through:
+                presenter.set_click_through(cur_ct)
+                _sync_cloak()
+                last_click_through = cur_ct
+                engine.notify_toast(
+                    "Click-Through ON" if cur_ct else "Click-Through OFF",
+                    duration_sec=2.4,
+                )
 
             frame = cap.get_latest_frame()
             if frame is not None and id(frame) != last_frame_id:

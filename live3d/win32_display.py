@@ -165,6 +165,26 @@ def _configure_win32_api() -> None:
     user32.GetWindowTextLengthW.restype = ctypes.c_int
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowTextW.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.UpdateWindow.restype = wintypes.BOOL
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    if hasattr(user32, "GetWindowLongPtrW"):
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    if hasattr(user32, "SetWindowLongPtrW"):
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    user32.SetWindowLongW.restype = wintypes.LONG
 
 
 _configure_win32_api()
@@ -383,7 +403,10 @@ class Win32BorderlessPresenter:
         self.kernel32 = ctypes.windll.kernel32
         self.on_key = on_key
         self.closed = False
-        self._click_through = click_through and not windowed_preview
+        self._windowed_preview = bool(windowed_preview)
+        self._click_through = bool(click_through) and not self._windowed_preview
+        self._class_name = f"Live3DAuraNPU_{id(self)}"
+        self._hinstance = self.kernel32.GetModuleHandleW(None)
 
         WS_POPUP = 0x80000000
         WS_VISIBLE = 0x10000000
@@ -393,12 +416,17 @@ class Win32BorderlessPresenter:
         WS_EX_LAYERED = 0x00080000
         WS_EX_NOACTIVATE = 0x08000000
         WS_EX_TOOLWINDOW = 0x00000080
-        LWA_ALPHA = 0x00000002
         WDA_EXCLUDEFROMCAPTURE = 0x00000011
         WM_DESTROY = 0x0002
         WM_CLOSE = 0x0010
         WM_ERASEBKGND = 0x0014
+        WM_MOUSEACTIVATE = 0x0021
+        WM_NCHITTEST = 0x0084
         WM_KEYDOWN = 0x0100
+        HTTRANSPARENT = -1
+        MA_NOACTIVATE = 3
+        SW_SHOWNOACTIVATE = 4
+        SW_SHOW = 5
         CS_HREDRAW = 0x0002
         CS_VREDRAW = 0x0001
         COLORONCOLOR = 3
@@ -447,6 +475,11 @@ class Win32BorderlessPresenter:
         def _wnd_proc(hwnd, msg, wparam, lparam):
             if msg == WM_ERASEBKGND:
                 return 1  # Suppress GDI background erase flicker
+            if self._click_through:
+                if msg == WM_NCHITTEST:
+                    return HTTRANSPARENT  # Guarantee kernel hit-testing passes straight through
+                if msg == WM_MOUSEACTIVATE:
+                    return MA_NOACTIVATE  # Never steal focus from game/desktop underneath
             if msg == WM_KEYDOWN:
                 if self.on_key is not None:
                     self.on_key(int(wparam))
@@ -458,8 +491,8 @@ class Win32BorderlessPresenter:
             return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
         self._wnd_proc_ref = WNDPROC(_wnd_proc)
-        hinstance = self.kernel32.GetModuleHandleW(None)
-        class_name = f"Live3DAuraNPU_{id(self)}"
+        hinstance = self._hinstance
+        class_name = self._class_name
 
         wc = WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
@@ -470,7 +503,7 @@ class Win32BorderlessPresenter:
         wc.lpszClassName = class_name
         self.user32.RegisterClassExW(ctypes.byref(wc))
 
-        if windowed_preview:
+        if self._windowed_preview:
             style = WS_OVERLAPPEDWINDOW | WS_VISIBLE
             ex_style = 0
             x, y = monitor.x + 80, monitor.y + 80
@@ -481,9 +514,12 @@ class Win32BorderlessPresenter:
                 w = min(1280, max(640, monitor.width - 160))
                 h = int(round(w * 9 / 16))
         else:
-            style = WS_POPUP | WS_VISIBLE
+            # Create borderless fullscreen window hidden first, apply layered/click-through styles
+            # and SetLayeredWindowAttributes BEFORE showing with SW_SHOWNOACTIVATE so Windows 11 DWM
+            # registers the transparent hit-test state cleanly without ever stealing foreground focus.
+            style = WS_POPUP
             ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-            if click_through:
+            if self._click_through:
                 ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
             x, y, w, h = monitor.x, monitor.y, monitor.width, monitor.height
 
@@ -492,8 +528,7 @@ class Win32BorderlessPresenter:
         )
         if not self.hwnd:
             raise RuntimeError("CreateWindowExW failed to create 3D presenter window.")
-        if self._click_through:
-            self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA)
+
         # Hide this 3D overlay window from WGC / DXGI capture to prevent mirror feedback
         try:
             self.user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
@@ -501,9 +536,13 @@ class Win32BorderlessPresenter:
             pass
 
         self._hid_cursor = False
-        if not click_through and not windowed_preview:
-            self.user32.ShowCursor(False)
-            self._hid_cursor = True
+        if not self._windowed_preview:
+            self.set_click_through(self._click_through)
+            self.user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if self._click_through else SW_SHOW)
+            self.user32.UpdateWindow(self.hwnd)
+            if not self._click_through:
+                self.user32.ShowCursor(False)
+                self._hid_cursor = True
 
         self._monitor = monitor
         self.hdc = self.user32.GetDC(self.hwnd)
@@ -512,17 +551,103 @@ class Win32BorderlessPresenter:
         self._rect = wintypes.RECT()
         self._pt = wintypes.POINT()
 
+    def _get_ex_style(self) -> int:
+        GWL_EXSTYLE = -20
+        fn = getattr(self.user32, "GetWindowLongPtrW", self.user32.GetWindowLongW)
+        return int(fn(self.hwnd, GWL_EXSTYLE))
+
+    def _set_ex_style(self, value: int) -> None:
+        GWL_EXSTYLE = -20
+        fn = getattr(self.user32, "SetWindowLongPtrW", self.user32.SetWindowLongW)
+        fn(self.hwnd, GWL_EXSTYLE, value)
+
+    def set_click_through(self, enabled: bool) -> None:
+        """Apply or remove Windows 11 click-through styles live on the 3D presenter window."""
+        if self.closed or self._windowed_preview:
+            return
+        WS_EX_TOPMOST = 0x00000008
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_NOACTIVATE = 0x08000000
+        LWA_ALPHA = 0x00000002
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        SWP_NOOWNERZORDER = 0x0200
+
+        self._click_through = bool(enabled)
+        cur = self._get_ex_style()
+        ct_mask = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+        if self._click_through:
+            new_ex = cur | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | ct_mask
+            self._set_ex_style(new_ex)
+            # Use alpha=254 (99.6% opaque, visually identical to 255) so Windows 11 DWM never
+            # optimizes away layered transparent hit-testing on full-monitor WS_POPUP overlays.
+            lwa_ok = self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 254, LWA_ALPHA)
+            if self._hid_cursor:
+                self.user32.ShowCursor(True)
+                self._hid_cursor = False
+            verified = self._get_ex_style()
+            print(
+                f"[Display] Click-Through ON | ExStyle=0x{verified:08X} "
+                f"(Layered={bool(verified & WS_EX_LAYERED)}, Transparent={bool(verified & WS_EX_TRANSPARENT)}, "
+                f"NoActivate={bool(verified & WS_EX_NOACTIVATE)}, LWA={bool(lwa_ok)})"
+            )
+        else:
+            new_ex = (cur & ~ct_mask) | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+            self._set_ex_style(new_ex)
+            if not self._hid_cursor:
+                self.user32.ShowCursor(False)
+                self._hid_cursor = True
+            print(f"[Display] Click-Through OFF | ExStyle=0x{self._get_ex_style():08X}")
+
+        self.user32.SetWindowPos(
+            self.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+        )
+
+    def verify_click_through_active(self) -> Tuple[bool, int]:
+        """Verify OS extended styles and kernel WindowFromPoint pass clicks through this window."""
+        if self.closed:
+            return False, 0
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_LAYERED = 0x00080000
+        ex = self._get_ex_style()
+        styles_ok = bool((ex & WS_EX_LAYERED) and (ex & WS_EX_TRANSPARENT))
+        cx = self._monitor.x + self._monitor.width // 2
+        cy = self._monitor.y + self._monitor.height // 2
+        pt = wintypes.POINT(cx, cy)
+        hit_hwnd = self.user32.WindowFromPoint(pt)
+        hit_passes = int(hit_hwnd or 0) != int(self.hwnd or 0)
+        return (styles_ok and hit_passes), ex
+
     def reassert_topmost(self) -> None:
         """Keep overlay above taskbar / Start menu popups in single-screen click-through mode."""
         if self.closed or not self._click_through:
             return
         HWND_TOPMOST = ctypes.c_void_p(-1)
-        SWP_NOMOVE = 0x0002
         SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
         SWP_NOACTIVATE = 0x0010
+        SWP_NOOWNERZORDER = 0x0200
+        SWP_NOSENDCHANGING = 0x0400
         try:
             self.user32.SetWindowPos(
-                self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
             )
         except Exception:
             pass
@@ -604,6 +729,10 @@ class Win32BorderlessPresenter:
                 self._hid_cursor = False
             self.user32.ReleaseDC(self.hwnd, self.hdc)
             self.user32.DestroyWindow(self.hwnd)
+            try:
+                self.user32.UnregisterClassW(self._class_name, self._hinstance)
+            except Exception:
+                pass
 
 
 class MultiGlobalHotkeyListener:
