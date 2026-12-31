@@ -156,7 +156,9 @@ jobs:
           3. **100% Pure-CNN `MiDaS v2.1 Small` (`224×384` INT8 QDQ) for AMD XDNA 2 NPU (`6–7 Hz -> 50–100+ Hz`)**:
              - Zero `LayerNorm` / `Softmax` / `GELU` operators — compiles into **1–2 giant contiguous INT8 NPU `EPContext` subgraphs** on AMD XDNA 2 WinML instead of 50 fragmented ViT subgraphs!
              - Also keeps cleaned `Depth-Anything-V2-Small` (`168×294`) selectable under "Cinema ViT Fine Depth" if desired.
-          4. **Clean 4K HUD**: Stripped `U+FE0F` variation selector so the leading `□` box before `Windows 3D 桌面` is completely gone.
+          4. **Rock-Solid Cinema Auto-Convergence Stabilizer (Zero Back-and-Forth Pumping!)**:
+             - Replaced per-frame `p75/p90` tail tracking and 70% hard cut jumps with a **wall-clock time-based low-pass filter (`tau=1.2s`) + `±0.045` hysteresis deadband + `0.06/s` slew-rate limiter** and robust `p5–p95` depth bounds (`[0.24, 0.76]`), eliminating front/back convergence jumping even during fast 3D game camera turns.
+          5. **Clean 4K HUD**: Stripped `U+FE0F` variation selector so the leading `□` box before `Windows 3D 桌面` is completely gone.
 
           ### 📦 Upgrade
           Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (auto-migrates to Direct-4K + Pure-CNN NPU while keeping your hotkeys), click **"⚡ 一鍵預編譯快取 ＆ NPU 效能測速"**, then press **`Alt + G`**!

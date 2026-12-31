@@ -112,12 +112,12 @@ class Live3DParams:
     pop_out_bias: float = 0.12          # pop-out distance offset (-0.35 recessed .. +0.35 closer pop-out)
     max_pop_out: float = 0.45           # safety cap on foreground pop-out above screen plane (0.10..0.50)
     window_violation_guard: bool = True # avoid foreground edges sticking out past left/right bezel
-    auto_conv_speed: float = 0.06       # smooth eye-comfort vergence tracking rate per frame
+    auto_conv_speed: float = 0.06       # max convergence slew rate (units/sec) for rock-solid eye comfort
 
     # Spatial Windows Desktop & Visual Comfort
     ui_text_protection: bool = True     # stabilize disparity inside dense UI/text panels so text stays crisp
     ema_alpha: float = 0.32             # disparity temporal smoothing factor (lower = smoother)
-    scene_cut_thresh: float = 0.12      # SAD threshold for hard scene cuts
+    scene_cut_thresh: float = 0.24      # SAD threshold for genuine hard scene cuts (ignores game camera pan)
     subtitle_guard: bool = True         # flatten bottom 14% band to protect taskbar/subtitles/HUD
 
     # Display / HUD / Cursor / Native Resolution Scale
@@ -147,13 +147,15 @@ class Live3DParams:
 
 
 class TemporalDisparityFilter:
-    """Temporal stabilizer + Auto-Depth + Auto-Convergence + UI Text Flatness Guard."""
+    """Cinema-grade temporal stabilizer with hysteresis deadband & slew-rate limited convergence."""
 
     def __init__(self) -> None:
         self._prev_small: Optional[np.ndarray] = None
         self._ema_disp: Optional[np.ndarray] = None
         self._ema_lo: float = 0.0
         self._ema_hi: float = 1.0
+        self._last_t: Optional[float] = None
+        self._smoothed_target_conv: Optional[float] = None
         self.active_convergence: float = 0.50
         self.active_depth_strength: float = 0.75
         self.last_scene_cut: bool = False
@@ -161,6 +163,8 @@ class TemporalDisparityFilter:
     def reset(self) -> None:
         self._prev_small = None
         self._ema_disp = None
+        self._last_t = None
+        self._smoothed_target_conv = None
         self.active_convergence = 0.50
         self.active_depth_strength = 0.75
 
@@ -187,56 +191,88 @@ class TemporalDisparityFilter:
         return (disp_01 * (1.0 - text_mask) + planar_disp * text_mask).astype(np.float32)
 
     def _compute_auto_depth_strength(
-        self, raw_disp: np.ndarray, sad: float, params: Live3DParams, is_cut: bool
+        self, raw_disp: np.ndarray, sad: float, params: Live3DParams, dt: float
     ) -> float:
         p5, p50, p95 = np.percentile(raw_disp, (5.0, 50.0, 95.0))
         rel_span = float(p95 - p5) / (abs(float(p50)) + 1e-3)
-        scene_gain = float(np.clip(0.55 + 0.50 * min(rel_span / 1.5, 1.35), 0.55, 1.20))
-        motion_factor = 1.0 if is_cut else float(np.clip(1.0 - max(0.0, sad - 0.03) * 2.5, 0.78, 1.0))
+        scene_gain = float(np.clip(0.65 + 0.40 * min(rel_span / 1.5, 1.35), 0.65, 1.18))
+        motion_factor = float(np.clip(1.0 - max(0.0, sad - 0.05) * 1.6, 0.82, 1.0))
 
         target_strength = float(np.clip(params.strength * scene_gain * motion_factor, 0.0, 1.50))
 
-        if is_cut:
-            self.active_depth_strength = 0.35 * self.active_depth_strength + 0.65 * target_strength
-        else:
-            speed = float(np.clip(params.auto_depth_speed, 0.01, 0.50))
-            self.active_depth_strength = (
-                (1.0 - speed) * self.active_depth_strength + speed * target_strength
-            )
+        # Smooth time-based tracking (tau ~ 1.4s) + slew limit so depth never pumps during gameplay
+        err = target_strength - self.active_depth_strength
+        if abs(err) > 0.03:
+            alpha = 1.0 - float(np.exp(-dt / 1.4))
+            step = err * alpha
+            max_step = 0.18 * dt
+            self.active_depth_strength += float(np.clip(step, -max_step, max_step))
         return self.active_depth_strength
 
     def _compute_auto_convergence(
-        self, disp_01: np.ndarray, params: Live3DParams, is_cut: bool
+        self, disp_01: np.ndarray, params: Live3DParams, is_cut: bool, dt: float
     ) -> float:
-        h, w = disp_01.shape
-        roi = disp_01[int(h * 0.15) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
-        focus_depth = float(np.percentile(roi, 75.0))
+        """Rock-solid cinema convergence: robust median ROI + hysteresis deadband + slew limiter.
 
-        target_conv = focus_depth - params.pop_out_bias
+        Eliminates front/back convergence pumping regardless of NPU framerate (7Hz or 100Hz)
+        or foreground objects/UI entering the screen edges.
+        """
+        h, w = disp_01.shape
+        roi = disp_01[int(h * 0.18) : int(h * 0.78), int(w * 0.22) : int(w * 0.78)]
+        p50, p70 = np.percentile(roi, (50.0, 70.0))
+        focus_depth = 0.65 * float(p50) + 0.35 * float(p70)
+
+        raw_target = focus_depth - params.pop_out_bias
 
         if params.window_violation_guard:
-            ew = max(2, int(w * 0.08))
-            left_edge = disp_01[:, :ew]
-            right_edge = disp_01[:, -ew:]
+            ew = max(2, int(w * 0.07))
+            # Exclude top HUD / bottom taskbar when measuring left/right bezel edges
+            edge_y0, edge_y1 = int(h * 0.12), int(h * 0.84)
+            left_edge = disp_01[edge_y0:edge_y1, :ew]
+            right_edge = disp_01[edge_y0:edge_y1, -ew:]
             edge_depth = float(
-                max(np.percentile(left_edge, 90.0), np.percentile(right_edge, 90.0))
+                max(np.percentile(left_edge, 80.0), np.percentile(right_edge, 80.0))
             )
-            edge_floor = edge_depth - max(0.0, params.pop_out_bias) * 0.35
-            target_conv = max(target_conv, edge_floor)
+            edge_floor = edge_depth - max(0.0, params.pop_out_bias) * 0.45
+            # Soft blend instead of hard max() clamp so a single NPC/icon at screen edge never slams depth
+            if edge_floor > raw_target:
+                raw_target = 0.68 * raw_target + 0.32 * edge_floor
 
-        target_conv = float(np.clip(target_conv, 0.08, 0.92))
+        # Keep convergence inside comfortable stereo range [0.24, 0.76] (prevents extreme 0.08 jumps!)
+        raw_target = float(np.clip(raw_target, 0.24, 0.76))
 
-        if is_cut:
-            self.active_convergence = 0.30 * self.active_convergence + 0.70 * target_conv
-        else:
-            speed = float(np.clip(params.auto_conv_speed, 0.01, 0.50))
-            self.active_convergence = (1.0 - speed) * self.active_convergence + speed * target_conv
+        # Pre-filter noisy frame-to-frame target with 1.2s low-pass filter
+        if self._smoothed_target_conv is None:
+            self._smoothed_target_conv = raw_target
+            self.active_convergence = raw_target
+            return self.active_convergence
 
+        pre_alpha = 1.0 - float(np.exp(-dt / (0.6 if is_cut else 1.2)))
+        self._smoothed_target_conv = (
+            (1.0 - pre_alpha) * self._smoothed_target_conv + pre_alpha * raw_target
+        )
+
+        # Hysteresis deadband: ignore small +/-0.045 fluctuations completely (0.000 movement!)
+        deadband = 0.045
+        diff = self._smoothed_target_conv - self.active_convergence
+        if abs(diff) <= deadband:
+            return self.active_convergence
+
+        excess = diff - (deadband if diff > 0.0 else -deadband)
+        # Slew-rate limit (default max 0.06 units/sec; 0.15/sec on genuine movie cut) -> silky eye comfort
+        max_rate = 0.15 if is_cut else float(np.clip(params.auto_conv_speed, 0.02, 0.20))
+        max_step = max_rate * dt
+        step = float(np.clip(excess * (1.0 - float(np.exp(-dt / 1.0))), -max_step, max_step))
+        self.active_convergence = float(np.clip(self.active_convergence + step, 0.24, 0.76))
         return self.active_convergence
 
     def update(
         self, raw_disp: np.ndarray, small_rgb_01: np.ndarray, params: Live3DParams
     ) -> np.ndarray:
+        now = time.perf_counter()
+        dt = 0.033 if self._last_t is None else float(np.clip(now - self._last_t, 0.004, 0.25))
+        self._last_t = now
+
         sad = 0.0
         is_cut = False
         if self._prev_small is not None and self._prev_small.shape == small_rgb_01.shape:
@@ -246,15 +282,17 @@ class TemporalDisparityFilter:
         self._prev_small = small_rgb_01
         self.last_scene_cut = is_cut
 
-        lo, hi = np.percentile(raw_disp, (2.0, 98.0))
+        # Use robust p5..p95 percentile range + time-based EMA (tau=1.2s) so 2% outlier pixels never pump scale
+        lo, hi = np.percentile(raw_disp, (5.0, 95.0))
         hi = max(float(hi), float(lo) + 1e-4)
         lo = float(lo)
 
-        if self._ema_disp is None or is_cut:
+        if self._ema_disp is None:
             self._ema_lo, self._ema_hi = lo, hi
         else:
-            self._ema_lo = 0.85 * self._ema_lo + 0.15 * lo
-            self._ema_hi = 0.85 * self._ema_hi + 0.15 * hi
+            range_alpha = 1.0 - float(np.exp(-dt / (0.35 if is_cut else 1.2)))
+            self._ema_lo = (1.0 - range_alpha) * self._ema_lo + range_alpha * lo
+            self._ema_hi = (1.0 - range_alpha) * self._ema_hi + range_alpha * hi
 
         norm = np.clip((raw_disp - self._ema_lo) / (self._ema_hi - self._ema_lo + 1e-5), 0.0, 1.0).astype(
             np.float32
@@ -266,16 +304,18 @@ class TemporalDisparityFilter:
         if self._ema_disp is None or is_cut or self._ema_disp.shape != norm.shape:
             self._ema_disp = norm
         else:
-            a = float(np.clip(params.ema_alpha, 0.05, 1.0))
-            self._ema_disp = ((1.0 - a) * self._ema_disp + a * norm).astype(np.float32)
+            # Frame-rate normalized temporal smoothing (behaves identically at 10Hz or 80Hz NPU!)
+            base_a = float(np.clip(params.ema_alpha, 0.05, 1.0))
+            eff_a = 1.0 - float((1.0 - base_a) ** (dt * 30.0))
+            self._ema_disp = ((1.0 - eff_a) * self._ema_disp + eff_a * norm).astype(np.float32)
 
         if params.auto_depth:
-            self._compute_auto_depth_strength(raw_disp, sad, params, is_cut)
+            self._compute_auto_depth_strength(raw_disp, sad, params, dt)
         else:
             self.active_depth_strength = float(np.clip(params.strength, 0.0, 1.50))
 
         if params.auto_convergence:
-            self._compute_auto_convergence(self._ema_disp, params, is_cut)
+            self._compute_auto_convergence(self._ema_disp, params, is_cut, dt)
         else:
             self.active_convergence = float(
                 np.clip(params.convergence - params.pop_out_bias, 0.05, 0.95)
