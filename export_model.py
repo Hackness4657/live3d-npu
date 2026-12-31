@@ -57,7 +57,17 @@ def export_midas_small_onnx(height: int, width: int, out_path: Path) -> None:
     import torch
 
     print(f"[Export:MiDaS-CNN] Loading intel-isl/MiDaS MiDaS_small (100% Pure-CNN for NPU) ...")
-    model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True).eval()
+    _orig_hub_load = torch.hub.load
+
+    def _trusted_hub_load(*hub_args, **hub_kwargs):
+        hub_kwargs.setdefault("trust_repo", True)
+        return _orig_hub_load(*hub_args, **hub_kwargs)
+
+    torch.hub.load = _trusted_hub_load
+    try:
+        model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True).eval()
+    finally:
+        torch.hub.load = _orig_hub_load
 
     class MiDaSWrapper(torch.nn.Module):
         def __init__(self, inner: torch.nn.Module) -> None:
