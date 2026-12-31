@@ -698,7 +698,7 @@ class PureNPULive3DEngine:
         d_tag = "AUTO" if p.auto_depth else "MAN"
         c_tag = "AUTO" if p.auto_convergence else "MAN"
         ct_tag = " [CT]" if p.click_through else ""
-        prof_lbl = get_profile_label(p.scene_profile)
+        prof_lbl = "".join(ch for ch in get_profile_label(p.scene_profile) if ord(ch) <= 0xFFFF).strip()
         extra = (
             f"  |  {self._toast_banner}"
             if self._toast_banner and time.perf_counter() < self._toast_until
@@ -711,6 +711,7 @@ class PureNPULive3DEngine:
             f"Pop {p.pop_out_bias:+.2f}  |  "
             f"Conv({c_tag}) {self.active_convergence:.2f}  |  {p.exit_hotkey_label}{extra}"
         )
+        text = "".join(ch for ch in text if ord(ch) <= 0xFFFF)
 
         h, w = bgr.shape[:2]
         if p.output_mode in ("full_sbs", "half_sbs"):

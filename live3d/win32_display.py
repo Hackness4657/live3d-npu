@@ -486,7 +486,6 @@ class Win32BorderlessPresenter:
                 return 0
             if msg in (WM_CLOSE, WM_DESTROY):
                 self.closed = True
-                self.user32.PostQuitMessage(0)
                 return 0
             return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 

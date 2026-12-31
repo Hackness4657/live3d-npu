@@ -68,7 +68,13 @@ jobs:
         run: |
           $logOut = "$env:TEMP\selftest_out.txt"
           $logErr = "$env:TEMP\selftest_err.txt"
-          $p = Start-Process -FilePath "dist\Live3D-NPU\Live3D-NPU.exe" -ArgumentList "--self-test" -RedirectStandardOutput $logOut -RedirectStandardError $logErr -Wait -PassThru
+          $p = Start-Process -FilePath "dist\Live3D-NPU\Live3D-NPU.exe" -ArgumentList "--self-test" -RedirectStandardOutput $logOut -RedirectStandardError $logErr -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            $p.Kill()
+            if (Test-Path $logOut) { Get-Content $logOut | ForEach-Object { Write-Host $_ } }
+            if (Test-Path $logErr) { Get-Content $logErr | ForEach-Object { Write-Host $_ } }
+            throw "Frozen Live3D-NPU.exe --self-test timed out after 120 seconds!"
+          }
           $combined = @()
           if (Test-Path $logOut) { $o = Get-Content $logOut; $o | ForEach-Object { Write-Host $_ }; $combined += $o }
           if (Test-Path $logErr) { $e = Get-Content $logErr; $e | ForEach-Object { Write-Host $_ }; $combined += $e }

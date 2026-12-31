@@ -49,7 +49,16 @@ def _handle_early_internal_flags() -> None:
         sys.exit(0)
 
     if "--self-test" in argv:
-        sys.exit(_run_self_test())
+        import traceback
+
+        try:
+            rc = _run_self_test()
+        except Exception:
+            traceback.print_exc()
+            rc = 1
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sys.exit(rc)
 
 
 def _run_self_test() -> int:
