@@ -167,12 +167,20 @@ def precompile_npu(onnx_path: Path, config_path: Path, cache_dir: Path, cache_ke
     print(f"[Precompile] Operator Report  : {cache_dir / cache_key / f'{cache_key}_report.json'}")
 
 
-def export_depth_qdq_a16w8(fp32_path: Path, qdq_path: Path, height: int, width: int) -> None:
-    """Export an AMD WinML 1.8 NPU-friendly A16W8 QDQ quantized copy of Depth-Anything-V2-Small.
+def export_depth_qdq_static(
+    fp32_path: Path,
+    qdq_path: Path,
+    height: int,
+    width: int,
+    mode: str = "a16w8",
+    calib_samples: int = 24,
+) -> None:
+    """Export an AMD XDNA 2 WinML NPU-compatible Static QDQ quantized Depth-Anything-V2-Small model.
 
-    Per AMD's official WinML Transformers guide (`clip-vit-base-patch16`), Windows ML 1.8
-    accelerates QDQ (`QUInt16` activations + symmetric `QInt8` weights, per-tensor) ViT models
-    directly on XDNA 2 NPU. Validates Pearson correlation against FP32 before keeping the file.
+    Supports:
+      - `a16w8`: `QUInt16` activations + symmetric `QInt8` weights (per-tensor, high fidelity)
+      - `u8s8` : `QUInt8` activations + symmetric `QInt8` weights (per-tensor, XDNA 2 X2 DPU native)
+    Validates finite outputs and Pearson correlation >= 0.85 against FP32 before keeping the file.
     """
     import numpy as np
     import onnxruntime as ort
@@ -192,29 +200,42 @@ def export_depth_qdq_a16w8(fp32_path: Path, qdq_path: Path, height: int, width: 
         yy = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
         xx = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
         img = np.zeros((3, height, width), dtype=np.float32)
-        if idx % 4 == 0:
-            # Sky-to-ground perspective gradient + foreground silhouette
+        kind = idx % 6
+        if kind == 0:
+            # Sky-to-ground perspective gradient + foreground subject
             img[0] = 0.25 + 0.55 * yy
             img[1] = 0.45 + 0.35 * (1.0 - yy)
             img[2] = 0.75 - 0.45 * yy
             img[:, height // 3 : height * 5 // 6, width // 3 : width * 2 // 3] = 0.82
-        elif idx % 4 == 1:
-            # Desktop / game UI cards over darker background
+        elif kind == 1:
+            # Desktop / game UI panels over scene background
             img[:] = 0.12 + 0.15 * xx
             img[:, 20:140, 30:190] = 0.92
             img[:, 50:200, 210:360] = 0.70
-        elif idx % 4 == 2:
+        elif kind == 2:
             # High-frequency spatial textures & edges
             img[0] = 0.5 + 0.35 * np.sin(xx * 18.0 + idx) * np.cos(yy * 12.0)
             img[1] = 0.5 + 0.35 * np.cos(xx * 10.0 - yy * 14.0)
             img[2] = 0.4 + 0.35 * yy
+        elif kind == 3:
+            # Indoor corridor vanishing-point depth cues
+            cx, cy = 0.5 + 0.1 * np.sin(idx), 0.45
+            rad = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+            img[0] = np.clip(0.15 + 0.9 * rad, 0.0, 1.0)
+            img[1] = np.clip(0.18 + 0.8 * rad, 0.0, 1.0)
+            img[2] = np.clip(0.22 + 0.7 * rad, 0.0, 1.0)
+        elif kind == 4:
+            # Dark cinema / game night scene with bright HUD highlights
+            img = rng.uniform(0.02, 0.25, size=(3, height, width)).astype(np.float32)
+            img[:, 10:36, 15:180] = 0.95
+            img[:, height - 45 : height - 8, 60:330] = 0.88
         else:
             img = rng.uniform(0.05, 0.95, size=(3, height, width)).astype(np.float32)
         norm = (np.clip(img, 0.0, 1.0) - mean) / std
         return norm[None, :, :, :].astype(np.float32)
 
     class _CalibReader(CalibrationDataReader):
-        def __init__(self, n: int = 8) -> None:
+        def __init__(self, n: int) -> None:
             self._items = [{"pixel_values": _make_sample(i)} for i in range(n)]
             self._it = iter(self._items)
 
@@ -224,17 +245,18 @@ def export_depth_qdq_a16w8(fp32_path: Path, qdq_path: Path, height: int, width: 
         def rewind(self):
             self._it = iter(self._items)
 
+    act_type = QuantType.QUInt16 if mode == "a16w8" else QuantType.QUInt8
     prep_path = qdq_path.with_name(f"{qdq_path.stem}_prep.onnx")
     try:
-        print(f"[Export:DepthQDQ] Quantizing {fp32_path.name} -> A16W8 QDQ ({qdq_path.name}) ...")
+        print(f"[Export:DepthQDQ] Quantizing {fp32_path.name} -> {mode.upper()} QDQ ({qdq_path.name}) ...")
         quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=False)
         src_for_q = prep_path if prep_path.exists() else fp32_path
         quantize_static(
             model_input=str(src_for_q),
             model_output=str(qdq_path),
-            calibration_data_reader=_CalibReader(8),
+            calibration_data_reader=_CalibReader(calib_samples),
             quant_format=QuantFormat.QDQ,
-            activation_type=QuantType.QUInt16,
+            activation_type=act_type,
             weight_type=QuantType.QInt8,
             per_channel=False,
             op_types_to_quantize=["MatMul", "Gemm", "Conv"],
@@ -249,13 +271,16 @@ def export_depth_qdq_a16w8(fp32_path: Path, qdq_path: Path, height: int, width: 
         ref_out = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"]).run(None, test_in)[0].reshape(-1)
         q_out = ort.InferenceSession(str(qdq_path), providers=["CPUExecutionProvider"]).run(None, test_in)[0].reshape(-1)
         if not np.isfinite(q_out).all():
-            raise RuntimeError("QDQ depth output contained non-finite values")
+            raise RuntimeError(f"{mode.upper()} QDQ depth output contained non-finite values")
         corr = float(np.corrcoef(ref_out, q_out)[0, 1])
-        print(f"[Export:DepthQDQ] Verified OK: {qdq_path.name} ({qdq_path.stat().st_size / 1e6:.1f} MB, corr={corr:.4f})")
+        print(
+            f"[Export:DepthQDQ] Verified OK ({mode.upper()}): {qdq_path.name} "
+            f"({qdq_path.stat().st_size / 1e6:.1f} MB, corr={corr:.4f})"
+        )
         if corr < 0.85:
-            raise RuntimeError(f"QDQ depth correlation too low ({corr:.4f} < 0.85)")
+            raise RuntimeError(f"{mode.upper()} QDQ depth correlation too low ({corr:.4f} < 0.85)")
     except Exception as exc:
-        print(f"[Export:DepthQDQ] Skipped optional A16W8 QDQ export: {exc}")
+        print(f"[Export:DepthQDQ] Skipped optional {mode.upper()} QDQ export: {exc}")
         qdq_path.unlink(missing_ok=True)
     finally:
         prep_path.unlink(missing_ok=True)
@@ -278,7 +303,7 @@ def main() -> None:
     parser.add_argument(
         "--bundle-installer-models",
         action="store_true",
-        help="Export shared 224x392 Depth ONNX (+ A16W8 QDQ for AMD WinML) + all 4 stereo MPI presets for single-EXE bundling",
+        help="Export shared 224x392 Depth ONNX (+ A16W8 & A8W8 Static QDQ for AMD WinML) + all 4 stereo MPI presets",
     )
     parser.add_argument("--precompile", action="store_true", help="Compile on AMD XDNA 2 NPU now")
     parser.add_argument("--config", type=Path, default=Path("vai_ep_config.json"))
@@ -290,9 +315,12 @@ def main() -> None:
         shared_depth = Path("models") / "da2_small_224x392.onnx"
         if not shared_depth.exists():
             export_depth_onnx(args.model_id, 224, 392, shared_depth)
-        shared_depth_qdq = Path("models") / "da2_small_224x392_qdq.onnx"
-        if not shared_depth_qdq.exists():
-            export_depth_qdq_a16w8(shared_depth, shared_depth_qdq, 224, 392)
+        shared_depth_a16w8 = Path("models") / "da2_small_224x392_qdq.onnx"
+        if not shared_depth_a16w8.exists():
+            export_depth_qdq_static(shared_depth, shared_depth_a16w8, 224, 392, mode="a16w8")
+        shared_depth_u8s8 = Path("models") / "da2_small_224x392_u8s8.onnx"
+        if not shared_depth_u8s8.exists():
+            export_depth_qdq_static(shared_depth, shared_depth_u8s8, 224, 392, mode="u8s8")
         for pname in ("desktop_hd", "zimo_m1", "aura", "fast"):
             pr = PRESETS[pname]
             sp = Path("models") / f"mpi_stereo_{pr['synth_w']}x{pr['synth_h']}_p{pr['planes']}.onnx"

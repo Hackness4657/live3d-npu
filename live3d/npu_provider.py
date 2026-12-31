@@ -293,10 +293,44 @@ def _ensure_dll_search_path(directory: Path) -> None:
         os.environ["PATH"] = f"{resolved};{cur_path}" if cur_path else resolved
 
 
+def _set_ucrt_env_var(name: str, value: str) -> None:
+    """Write an env var to Python, Win32 kernel32, AND MSVC UCRT (`ucrtbase.dll!_wputenv_s`).
+
+    Required to prevent `0xC0000409` native crash in `Microsoft.WinML.AMD.NPU.EP.Framework.2`
+    (`2.1000.81.0`, `waic_mlir.dll`) where `getenv("Runtime.disable_residency_controller")`
+    reads UCRT's `_environ` table directly (WindowsAppSDK#7027).
+    """
+    os.environ[name] = value
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetEnvironmentVariableW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        kernel32.SetEnvironmentVariableW.restype = wintypes.BOOL
+        kernel32.SetEnvironmentVariableW(name, value)
+    except Exception:
+        pass
+    for crt_name in ("ucrtbase.dll", "msvcrt.dll"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            crt = ctypes.CDLL(crt_name)
+            fn = crt._wputenv_s
+            fn.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            fn.restype = ctypes.c_int
+            fn(name, value)
+        except Exception:
+            continue
+
+
 def _register_ort_ep_library(ort, ep_name: str, lib_path: str, source_label: str) -> Tuple[bool, str]:
     """Safely register an external ONNX Runtime Plugin EP DLL (resolving transitive DLL deps)."""
     # Protect against VitisAI EP 2.1000.81.0 residency controller crash (WindowsAppSDK#7027)
-    os.environ.setdefault("Runtime.disable_residency_controller", "false")
+    _set_ucrt_env_var("Runtime.disable_residency_controller", "false")
 
     dll = Path(lib_path)
     if not dll.exists():
@@ -375,7 +409,7 @@ def _discover_windows_appx_ep_dlls(vendor: str) -> List[Tuple[Path, str]]:
 
     ps_cmd = (
         f"Get-AppxPackage | Where-Object {{ $_.Name -match '{pattern}' }} | "
-        "Sort-Object Version -Descending | "
+        "Sort-Object { [version]$_.Version } -Descending | "
         "Select-Object Name, Version, InstallLocation | ConvertTo-Json -Compress"
     )
     found: List[Tuple[Path, str]] = []
@@ -832,6 +866,21 @@ def _apply_amd_winml_session_options(
         raise ValueError(f"Unknown WinML strategy: {strat_id}")
 
 
+def _ctx_has_ep_context(ctx_path: Path) -> bool:
+    """Verify a compiled `*_ctx.onnx` genuinely embeds VitisAI `EPContext` NPU machine code.
+
+    If `ModelCompiler` silently fell back to CPU, the saved `.onnx` contains only CPU nodes
+    and NO `"EPContext"` op — rejecting it prevents fake CPU-only caches from masquerading as NPU.
+    """
+    if not ctx_path.exists() or ctx_path.stat().st_size < 128:
+        return False
+    try:
+        data = ctx_path.read_bytes()
+        return b"EPContext" in data
+    except Exception:
+        return False
+
+
 def run_npu_compile_probe_cli(spec_path_str: str) -> int:
     """Isolated worker entry (`--npu-compile-probe <spec.json>`) for AMD WinML compilation.
 
@@ -839,12 +888,13 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
     C++ fatal abort (`0xC0000409` / `0xC0000005` inside `onnxruntime_vitisai_ep.dll`) only
     terminates this worker and NEVER crashes the main `Live3D-NPU.exe` GUI application.
     """
+    _set_ucrt_env_var("Runtime.disable_residency_controller", "false")
     import onnxruntime as ort
 
-    os.environ.setdefault("Runtime.disable_residency_controller", "false")
     result: Dict[str, Any] = {
         "ok": False,
         "npu_active": False,
+        "has_ep_context": False,
         "npu_nodes": 0,
         "cpu_nodes": 0,
         "gpu_nodes": 0,
@@ -877,14 +927,19 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
             if use_compiler and hasattr(ort, "ModelCompiler"):
                 comp_opts = ort.SessionOptions()
                 comp_opts.log_severity_level = 2
+                comp_opts.add_session_config_entry("ep.context_embed_mode", "1")
                 _apply_amd_winml_session_options(ort, comp_opts, strat_id, npu_devs, config_path)
                 if ctx_out_path.exists():
                     ctx_out_path.unlink(missing_ok=True)
                 compiler = ort.ModelCompiler(comp_opts, str(model_path))
                 compiler.compile_to_file(str(ctx_out_path))
-                if ctx_out_path.exists() and ctx_out_path.stat().st_size > 0:
+                if _ctx_has_ep_context(ctx_out_path):
                     target_file = ctx_out_path
                     created_ctx = True
+                    result["has_ep_context"] = True
+                else:
+                    # Compiled file has no EPContext (silent CPU fallback) -> discard immediately
+                    ctx_out_path.unlink(missing_ok=True)
 
             run_opts = ort.SessionOptions()
             run_opts.log_severity_level = 2
@@ -1023,23 +1078,33 @@ def _build_amd_npu_session(
     cache_key: str,
     enable_report: bool = False,
 ):
+    _set_ucrt_env_var("Runtime.disable_residency_controller", "false")
     import onnxruntime as ort
-
-    os.environ.setdefault("Runtime.disable_residency_controller", "false")
 
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Fresh v211 cache key so older caches or broken strategies are cleanly re-probed once
-    v211_key = f"{cache_key}_v211"
-    ctx_in_cache = cache_dir / f"{v211_key}_ctx.onnx"
-    meta_path = cache_dir / f"{v211_key}_probe.meta.json"
+    # Fresh v212 cache key so older caches or broken strategies are cleanly re-probed once
+    v212_key = f"{cache_key}_v212"
+    ctx_in_cache = cache_dir / f"{v212_key}_ctx.onnx"
+    meta_path = cache_dir / f"{v212_key}_probe.meta.json"
 
-    # Prefer sibling A16W8 QDQ quantized ONNX if bundled (AMD WinML 1.8 accelerates QDQ ViTs on NPU!)
-    qdq_candidate = model_path.with_name(f"{model_path.stem}_qdq.onnx")
+    # Candidate model priority for AMD WinML Store EP (`2.1000.81.0` / `1.8.80.0`):
+    #   1. Pre-compiled genuine EPContext (`*_ctx.onnx` beside model, loads in <0.9s!)
+    #   2. Static QDQ A16W8 (`*_qdq.onnx`: QUInt16 activations + QInt8 weights)
+    #   3. Static QDQ A8W8  (`*_u8s8.onnx`: QUInt8 activations + QInt8 weights, X2 DPU native!)
+    #   4. Original FP32 ONNX
+    ctx_beside = model_path.with_name(f"{model_path.stem}_ctx.onnx")
+    qdq_a16w8 = model_path.with_name(f"{model_path.stem}_qdq.onnx")
+    qdq_u8s8 = model_path.with_name(f"{model_path.stem}_u8s8.onnx")
+
     candidate_models: List[Path] = []
-    if qdq_candidate.exists():
-        candidate_models.append(qdq_candidate)
+    if _ctx_has_ep_context(ctx_beside):
+        candidate_models.append(ctx_beside)
+    if qdq_a16w8.exists():
+        candidate_models.append(qdq_a16w8)
+    if qdq_u8s8.exists():
+        candidate_models.append(qdq_u8s8)
     candidate_models.append(model_path)
 
     model_sig = "|".join(
@@ -1059,6 +1124,7 @@ def _build_amd_npu_session(
     def _load_verified_strategy(
         target_model: Path, strat_id: str, npu_nodes: int, label: str
     ):
+        _set_ucrt_env_var("Runtime.disable_residency_controller", "false")
         so = ort.SessionOptions()
         so.log_severity_level = 2
         if strat_id.startswith("winml_"):
@@ -1067,7 +1133,7 @@ def _build_amd_npu_session(
         else:
             vai_opts: Dict[str, str] = {
                 "cache_dir": str(cache_dir.resolve()),
-                "cache_key": v211_key,
+                "cache_key": v212_key,
                 "enable_cache_file_io_in_mem": "0",
             }
             if strat_id == "legacy_vitisai_cfg" and config_path.exists():
@@ -1122,14 +1188,19 @@ def _build_amd_npu_session(
     plan: List[Tuple[Path, str, bool]] = []
     if is_plugin_ep and npu_devs:
         for cand in candidate_models:
-            # AMD official WinML order: PREFER_NPU direct (run_clip.py), PREFER_NPU + ModelCompiler (run_model.py),
-            # explicit NPU device only (no CPU EP!), and explicit NPU device + config_file.
-            plan.append((cand, "winml_prefer_npu", False))
-            plan.append((cand, "winml_prefer_npu", True))
-            plan.append((cand, "winml_npu_dev", False))
-            plan.append((cand, "winml_npu_dev", True))
-            if config_path.exists():
-                plan.append((cand, "winml_npu_dev_cfg", False))
+            already_ctx = _ctx_has_ep_context(cand)
+            if already_ctx:
+                # Pre-compiled EPContext loads directly via Plugin EP v2 NPU-only binding!
+                plan.append((cand, "winml_npu_dev", False))
+                plan.append((cand, "winml_prefer_npu", False))
+            else:
+                # Verified XDNA 2 WinML order:
+                # 1. Plugin EP v2 NPU-only binding (add_provider_for_devices([npu_dev], {}), NO CPU EP, NO custom config!)
+                # 2. PREFER_NPU policy (AMD official run_clip.py / run_model.py)
+                plan.append((cand, "winml_npu_dev", True))
+                plan.append((cand, "winml_npu_dev", False))
+                plan.append((cand, "winml_prefer_npu", True))
+                plan.append((cand, "winml_prefer_npu", False))
     elif has_legacy_vai:
         for cand in candidate_models:
             plan.append((cand, "legacy_vitisai_default", False))
@@ -1149,20 +1220,24 @@ def _build_amd_npu_session(
                 "use_compiler": use_mc,
                 "config_path": str(config_path.resolve()) if config_path.exists() else "",
                 "cache_dir": str(cache_dir.resolve()),
-                "cache_key": v211_key,
+                "cache_key": v212_key,
             },
             timeout_sec=120.0,
         )
         print(
             f"[NPU:AMD-Probe] Result ({cand.name} / {strat_id} mc={use_mc}): "
-            f"ok={res.get('ok')} npu_active={res.get('npu_active')} "
+            f"ok={res.get('ok')} npu_active={res.get('npu_active')} ep_ctx={res.get('has_ep_context')} "
             f"NPU_ops={res.get('npu_nodes', 0)} ({res.get('npu_ms', 0)}ms) "
             f"CPU_ops={res.get('cpu_nodes', 0)} ({res.get('cpu_ms', 0)}ms) "
             f"GPU_ops={res.get('gpu_nodes', 0)} err={res.get('error', '')}"
         )
 
         if res.get("ok") and res.get("npu_active"):
-            target_file = ctx_in_cache if (res.get("used_ctx") and ctx_in_cache.exists()) else cand
+            target_file = (
+                ctx_in_cache
+                if (res.get("used_ctx") and _ctx_has_ep_context(ctx_in_cache))
+                else cand
+            )
             lbl = (
                 "AMD XDNA 2 NPU (WinML VitisAI)"
                 if strat_id.startswith("winml_")
@@ -1178,6 +1253,7 @@ def _build_amd_npu_session(
                             "strategy": strat_id,
                             "target_file": str(target_file.resolve()),
                             "npu_nodes": int(res.get("npu_nodes", 1)),
+                            "has_ep_context": bool(res.get("has_ep_context") or _ctx_has_ep_context(target_file)),
                         }
                     ),
                     encoding="utf-8",
