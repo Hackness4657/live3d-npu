@@ -211,8 +211,8 @@ def run_live_session(
 
     _sync_cloak()
 
-    # Event-driven ultra-low-latency presentation loop (0ms wait on new frames; 60Hz cursor-only cap)
-    cursor_only_interval = 1.0 / 60.0
+    # Event-driven ultra-low-latency presentation loop (0ms wait on new frames; 30Hz cursor-only idle cap)
+    cursor_only_interval = 1.0 / 30.0
     last_frame_id: Optional[int] = None
     last_seq: int = -1
     last_cursor: Optional[tuple[float, float]] = None
@@ -246,18 +246,21 @@ def run_live_session(
             toast_vis = engine.is_toast_visible()
 
             new_video = cur_seq != last_seq
-            cursor_or_toast = (cur_norm != last_cursor or toast_vis != last_toast_vis) and (
-                (t0 - last_present_t) >= cursor_only_interval
-            )
+            cursor_or_toast = (not new_video) and (
+                cur_norm != last_cursor or toast_vis != last_toast_vis
+            ) and ((t0 - last_present_t) >= cursor_only_interval)
 
             if new_video or cursor_or_toast:
                 out_img = engine.render_presentable_frame(source_cursor_norm=cur_norm)
                 if out_img is not None:
+                    tp0 = time.perf_counter()
                     presenter.present(out_img)
+                    tp1 = time.perf_counter()
+                    engine.report_presented_frame((tp1 - tp0) * 1000.0, is_new_video=new_video)
                     last_seq = cur_seq
                     last_cursor = cur_norm
                     last_toast_vis = toast_vis
-                    last_present_t = time.perf_counter()
+                    last_present_t = tp1
             else:
                 # Sleep until the stereo thread finishes the next 60fps frame (or 8ms max for message pump)
                 engine.wait_for_new_frame(timeout_sec=0.008)

@@ -169,12 +169,79 @@ def _run_self_test() -> int:
         print("[SelfTest] Bundled DA2 140x252 + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
 
     import time
+    import cv2
     import numpy as np
-    from live3d.npu_pipeline import FastZeroGPUStereoSynthesizer, _sanitize_osd_text
+    from live3d.npu_pipeline import (
+        FastZeroGPUStereoSynthesizer,
+        Live3DParams,
+        PureNPULive3DEngine,
+        TemporalDisparityFilter,
+        _sanitize_osd_text,
+    )
 
     assert _sanitize_osd_text("🖥️ Windows 3D 桌面") == "Windows 3D 桌面", "Emoji/VS16 sanitize failed"
 
-    # Verify Direct-4K 32-bit BGRA Half-SBS 100% C++ OpenCV AVX2 CV_16SC2 remap
+    # 1. Verify TemporalDisparityFilter Static-Pixel Affine Lock kills ±40% ViT scale/shift jumping
+    tdf = TemporalDisparityFilter()
+    tp = Live3DParams()
+    tp.apply_profile("cinema")
+    rng = np.random.default_rng(42)
+    yy = np.linspace(0.0, 1.0, 140, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, 252, dtype=np.float32)[None, :]
+    base_disp = np.clip(0.20 + 0.65 * yy + 0.12 * np.sin(xx * 6.0), 0.05, 0.95).astype(np.float32)
+    base_rgb = np.stack(
+        [
+            np.clip(0.3 + 0.5 * yy, 0.0, 1.0),
+            np.clip(0.5 + 0.3 * np.sin(xx * 9.0), 0.0, 1.0),
+            np.clip(0.7 - 0.4 * yy, 0.0, 1.0),
+        ],
+        axis=2,
+    ).astype(np.float32)
+    bg_means = []
+    convs = []
+    for k in range(20):
+        scale_j = float(rng.uniform(0.60, 1.40))
+        shift_j = float(rng.uniform(-5.0, 5.0))
+        rgb_k = base_rgb.copy()
+        disp_k = base_disp * scale_j + shift_j
+        # Small moving foreground box (4% of frame)
+        bx = 20 + k * 6
+        rgb_k[50:78, bx : bx + 28, :] = 0.95
+        disp_k[50:78, bx : bx + 28] = 0.95 * scale_j + shift_j
+        mapped_k = tdf.update(disp_k, rgb_k, tp)
+        if k >= 3:
+            bg_means.append(float(np.mean(mapped_k[85:130, 10:240])))
+            convs.append(float(tdf.active_convergence))
+    bg_std = float(np.std(bg_means))
+    conv_span = float(max(convs) - min(convs))
+    assert bg_std < 0.015, f"Affine-lock failed: static bg disparity std={bg_std:.4f} >= 0.015"
+    assert conv_span < 0.020, f"Convergence drifted under ViT affine jitter: span={conv_span:.4f}"
+    print(f"[SelfTest] Temporal Affine-Lock OK! (bg_std={bg_std:.5f}, conv_span={conv_span:.5f})")
+
+    # 2. Verify 60Hz Phase-Correlate Camera-Pan Depth Reprojection tracks pan accurately
+    hann = cv2.createHanningWindow((112, 64), cv2.CV_32F)
+    tex_src = np.zeros((256, 448, 4), dtype=np.uint8)
+    tex_src[:, :, 3] = 255
+    for cy_i, cx_i, rad_i, col_i in ((110, 160, 32, 220), (140, 290, 28, 190), (80, 230, 22, 240)):
+        cv2.circle(tex_src, (cx_i, cy_i), rad_i, (col_i, col_i, col_i, 255), -1)
+    M_pan = np.array([[1.0, 0.0, 16.0], [0.0, 1.0, -8.0]], dtype=np.float32)
+    tex_pan = cv2.warpAffine(tex_src, M_pan, (448, 256), borderMode=cv2.BORDER_REPLICATE)
+    ref_tiny = cv2.resize(tex_src, (112, 64), interpolation=cv2.INTER_AREA)
+    ref_luma = (
+        ref_tiny[:, :, 0].astype(np.float32) * (0.114 / 255.0)
+        + ref_tiny[:, :, 1].astype(np.float32) * (0.587 / 255.0)
+        + ref_tiny[:, :, 2].astype(np.float32) * (0.299 / 255.0)
+    )
+    disp_obj = cv2.resize(tex_src[:, :, 0].astype(np.float32) / 255.0, (252, 140), interpolation=cv2.INTER_LINEAR)
+    disp_gt = cv2.resize(tex_pan[:, :, 0].astype(np.float32) / 255.0, (252, 140), interpolation=cv2.INTER_LINEAR)
+    disp_reproj, dx_p, dy_p, resp_p = PureNPULive3DEngine.reproject_depth_phase_correlate(
+        disp_obj, ref_luma, tex_pan, hann
+    )
+    reproj_corr = float(np.corrcoef(disp_reproj.reshape(-1), disp_gt.reshape(-1))[0, 1])
+    assert reproj_corr > 0.92, f"Phase-correlate depth reprojection corr too low: {reproj_corr:.4f}"
+    print(f"[SelfTest] 60Hz Phase-Correlate Depth Reprojection OK! (dx={dx_p:.2f}, dy={dy_p:.2f}, corr={reproj_corr:.4f})")
+
+    # 3. Verify Direct-4K 32-bit BGRA Half-SBS 100% C++ OpenCV AVX2 CV_16SC2 remap
     src_4k_bgra = np.zeros((2160, 3840, 4), dtype=np.uint8)
     src_4k_bgra[:, :, 3] = 255
     disp_140 = np.full((140, 252), 0.65, dtype=np.float32)
@@ -197,15 +264,22 @@ def _run_self_test() -> int:
             pres.poll_events()
         finally:
             pres.close()
-        print("[SelfTest] Win32 64-bit GDI 32bpp SetDIBitsToDevice 4K presenter blit OK!")
+        print("[SelfTest] Win32 64-bit GDI 32bpp CreateDIBSection+BitBlt presenter OK!")
 
         pres_ct = Win32BorderlessPresenter(monitor=mons[0], windowed_preview=False, click_through=True)
         try:
             pres_ct.present(fast_out)
+            t_p0 = time.perf_counter()
+            for _ in range(5):
+                pres_ct.present(fast_out)
+            avg_pres_ms = ((time.perf_counter() - t_p0) * 1000.0) / 5.0
             pres_ct.poll_events()
             ct_ok, ct_ex = pres_ct.verify_click_through_active()
             assert ct_ok, f"Click-through verification failed (ExStyle=0x{ct_ex:08X})"
-            print(f"[SelfTest] Win32 Click-Through WindowFromPoint verified OK! (ExStyle=0x{ct_ex:08X})")
+            print(
+                f"[SelfTest] Win32 Click-Through BitBlt verified OK! "
+                f"(ExStyle=0x{ct_ex:08X}, present_avg={avg_pres_ms:.1f} ms)"
+            )
         finally:
             pres_ct.close()
 

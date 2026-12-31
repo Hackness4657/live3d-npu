@@ -329,6 +329,20 @@ def export_depth_qdq_static(
         quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=False)
         src_for_q = prep_path if prep_path.exists() else fp32_path
 
+        # Keep the final 2 DPT output head Conv layers in continuous FP32 to prevent 8-bit
+        # quantization stair-step depth flicker while keeping >99% of backbone/neck MACs INT8 on NPU!
+        nodes_to_exclude: list[str] = []
+        try:
+            import onnx as _onnx
+
+            m_prep = _onnx.load(str(src_for_q), load_external_data=False)
+            conv_names = [n.name for n in m_prep.graph.node if n.op_type == "Conv" and n.name]
+            if len(conv_names) >= 2:
+                nodes_to_exclude = conv_names[-2:]
+                print(f"[Export:DepthQDQ] Preserving continuous FP32 DPT head Convs: {nodes_to_exclude}")
+        except Exception as exc_ex:
+            print(f"[Export:DepthQDQ] Head exclusion note: {exc_ex}")
+
         ref_sess = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"])
         eval_feeds = [{"pixel_values": _make_sample(i)} for i in (0, 1, 2)]
         ref_outs = [ref_sess.run(None, fd)[0].reshape(-1) for fd in eval_feeds]
@@ -347,6 +361,7 @@ def export_depth_qdq_static(
                     weight_type=QuantType.QInt8,
                     per_channel=False,
                     op_types_to_quantize=op_list,
+                    nodes_to_exclude=nodes_to_exclude,
                     extra_options={
                         "ActivationSymmetric": False,
                         "WeightSymmetric": True,

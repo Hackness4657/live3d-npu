@@ -217,6 +217,8 @@ class WGCCapture(BaseCapture):
 
         self._lock = threading.Lock()
         self._latest_bgra: Optional[np.ndarray] = None
+        self._cap_ring: list[np.ndarray] = []
+        self._cap_ring_idx: int = 0
         self._control: Optional[InternalCaptureControl] = None
         self._closed = False
         self._hwnd: Optional[int] = None
@@ -242,16 +244,20 @@ class WGCCapture(BaseCapture):
         @self._capture.event
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl) -> None:
             self._control = capture_control
-            # Keep native 32-bit BGRA directly (zero BGRA->BGR channel stripping!)
-            bgra = np.ascontiguousarray(frame.frame_buffer, dtype=np.uint8)
-            if bgra is frame.frame_buffer:
-                bgra = bgra.copy()
+            fb = frame.frame_buffer
+            # Pre-allocated 5-slot 4K BGRA ring: zero per-frame 33MB VirtualAlloc / page-fault stutter!
+            if not self._cap_ring or self._cap_ring[0].shape != fb.shape:
+                self._cap_ring = [np.empty(fb.shape, dtype=np.uint8) for _ in range(5)]
+                self._cap_ring_idx = 0
+            slot = self._cap_ring[self._cap_ring_idx]
+            self._cap_ring_idx = (self._cap_ring_idx + 1) % len(self._cap_ring)
+            np.copyto(slot, fb)
             with self._lock:
-                self._latest_bgra = bgra
+                self._latest_bgra = slot
             cb = self._on_frame
             if cb is not None:
                 try:
-                    cb(bgra)
+                    cb(slot)
                 except Exception:
                     pass
 

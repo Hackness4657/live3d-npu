@@ -89,11 +89,11 @@ def _model_status_badge(path_str: str) -> Tuple[str, str]:
 
     cache_dir = get_app_data_dir() / "npu_cache"
     ctx_beside = p.with_name(f"{p.stem}_ctx.onnx")
-    meta_v231 = cache_dir / f"{p.stem}_bf16_v231_probe.meta.json"
-    has_v231_ctx = cache_dir.exists() and any(cache_dir.glob(f"{p.stem}_bf16_v231*_ctx.onnx"))
+    meta_v232 = cache_dir / f"{p.stem}_bf16_v232_probe.meta.json"
+    has_v232_ctx = cache_dir.exists() and any(cache_dir.glob(f"{p.stem}_bf16_v232*_ctx.onnx"))
     ov_cache = cache_dir / "openvino_npu"
     has_ov_blob = ov_cache.exists() and any(ov_cache.glob("*.blob"))
-    if ctx_beside.exists() or meta_v231.exists() or has_v231_ctx or has_ov_blob:
+    if ctx_beside.exists() or meta_v232.exists() or has_v232_ctx or has_ov_blob:
         return (tr("model_precompiled"), SUCCESS)
     return (tr("model_ready"), ACCENT)
 
@@ -1249,7 +1249,7 @@ class Live3DConsumerApp(ctk.CTk):
         )
         save_settings(
             {
-                "schema_version": 231,
+                "schema_version": 232,
                 "language": self.lang_code_var.get(),
                 "scene_profile": self.live_params.scene_profile,
                 "capture_mode": self.cap_mode_var.get(),

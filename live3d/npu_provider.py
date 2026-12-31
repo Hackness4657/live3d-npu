@@ -1098,8 +1098,8 @@ def _build_amd_npu_session(
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Fresh v231 cache key so fast 140x252 & 168x294 clean MAC QDQ models are benchmark-selected
-    v230_key = f"{cache_key}_v231"
+    # Fresh v232 cache key so continuous FP32-head QDQ depth models are cleanly compiled & cached
+    v230_key = f"{cache_key}_v232"
     meta_path = cache_dir / f"{v230_key}_probe.meta.json"
 
     # Candidate model priority for AMD XDNA 2 WinML Store EP (`2.1000.81.0` / `1.8.80.0`):

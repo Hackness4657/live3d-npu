@@ -92,6 +92,31 @@ def _configure_win32_api() -> None:
         wintypes.UINT,
     ]
     gdi32.SetDIBitsToDevice.restype = ctypes.c_int
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        wintypes.LPCVOID,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.BitBlt.restype = wintypes.BOOL
 
     # --- user32 ---
     user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -438,6 +463,7 @@ class Win32BorderlessPresenter:
         SW_SHOW = 5
         CS_HREDRAW = 0x0002
         CS_VREDRAW = 0x0001
+        CS_OWNDC = 0x0020
         COLORONCOLOR = 3
 
         WNDPROC = ctypes.WINFUNCTYPE(
@@ -478,7 +504,7 @@ class Win32BorderlessPresenter:
         self._bmi = BITMAPINFOHEADER()
         self._bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         self._bmi.biPlanes = 1
-        self._bmi.biBitCount = 24
+        self._bmi.biBitCount = 32
         self._bmi.biCompression = 0  # BI_RGB
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
@@ -504,7 +530,7 @@ class Win32BorderlessPresenter:
 
         wc = WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.style = CS_HREDRAW | CS_VREDRAW
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC
         wc.lpfnWndProc = self._wnd_proc_ref
         wc.hInstance = hinstance
         wc.hbrBackground = self.gdi32.GetStockObject(4)  # BLACK_BRUSH
@@ -543,18 +569,29 @@ class Win32BorderlessPresenter:
         except Exception:
             pass
 
+        self._monitor = monitor
         self._hid_cursor = False
         if not self._windowed_preview:
             self.set_click_through(self._click_through)
             self.user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if self._click_through else SW_SHOW)
             self.user32.UpdateWindow(self.hwnd)
-            if not self._click_through:
+            if self._click_through:
+                ok_ct, _ = self.verify_click_through_active()
+                if not ok_ct:
+                    # Automatic fallback to alpha=254 if a Windows build requires non-255 LWA
+                    self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 254, 0x00000002)
+            else:
                 self.user32.ShowCursor(False)
                 self._hid_cursor = True
 
-        self._monitor = monitor
         self.hdc = self.user32.GetDC(self.hwnd)
         self.gdi32.SetStretchBltMode(self.hdc, COLORONCOLOR)
+        self._mem_dc = self.gdi32.CreateCompatibleDC(self.hdc)
+        self._dib_hbmp = None
+        self._dib_old_obj = None
+        self._dib_bits_ptr: Optional[int] = None
+        self._dib_w: int = 0
+        self._dib_h: int = 0
         self._msg = wintypes.MSG()
         self._rect = wintypes.RECT()
         self._pt = wintypes.POINT()
@@ -592,9 +629,15 @@ class Win32BorderlessPresenter:
         if self._click_through:
             new_ex = cur | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | ct_mask
             self._set_ex_style(new_ex)
-            # Use alpha=254 (99.6% opaque, visually identical to 255) so Windows 11 DWM never
-            # optimizes away layered transparent hit-testing on full-monitor WS_POPUP overlays.
-            lwa_ok = self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 254, LWA_ALPHA)
+            # Use opaque alpha=255 so Windows 11 DWM skips full-4K translucent alpha blending
+            # against the game underneath, while preserving WS_EX_LAYERED | WS_EX_TRANSPARENT!
+            lwa_alpha = 255
+            lwa_ok = self.user32.SetLayeredWindowAttributes(self.hwnd, 0, lwa_alpha, LWA_ALPHA)
+            if self.user32.IsWindowVisible(self.hwnd):
+                ok_ct, _ = self.verify_click_through_active()
+                if not ok_ct:
+                    lwa_alpha = 254
+                    lwa_ok = self.user32.SetLayeredWindowAttributes(self.hwnd, 0, lwa_alpha, LWA_ALPHA)
             if self._hid_cursor:
                 self.user32.ShowCursor(True)
                 self._hid_cursor = False
@@ -602,7 +645,7 @@ class Win32BorderlessPresenter:
             print(
                 f"[Display] Click-Through ON | ExStyle=0x{verified:08X} "
                 f"(Layered={bool(verified & WS_EX_LAYERED)}, Transparent={bool(verified & WS_EX_TRANSPARENT)}, "
-                f"NoActivate={bool(verified & WS_EX_NOACTIVATE)}, LWA={bool(lwa_ok)})"
+                f"NoActivate={bool(verified & WS_EX_NOACTIVATE)}, LWA={bool(lwa_ok)} alpha={lwa_alpha})"
             )
         else:
             new_ex = (cur & ~ct_mask) | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
@@ -697,13 +740,53 @@ class Win32BorderlessPresenter:
             self.user32.DispatchMessageW(ctypes.byref(self._msg))
         return not self.closed
 
-    def present(self, img_uint8: np.ndarray) -> None:
-        """Blit 32-bit BGRA or 24-bit BGR uint8 image to window using native Win32 GDI (0% GPU).
+    def _release_dib_section(self) -> None:
+        if getattr(self, "_dib_hbmp", None):
+            try:
+                if getattr(self, "_mem_dc", None) and getattr(self, "_dib_old_obj", None):
+                    self.gdi32.SelectObject(self._mem_dc, self._dib_old_obj)
+                self.gdi32.DeleteObject(self._dib_hbmp)
+            except Exception:
+                pass
+            self._dib_hbmp = None
+            self._dib_old_obj = None
+            self._dib_bits_ptr = None
+            self._dib_w = 0
+            self._dib_h = 0
 
-        When `img_uint8` is 32-bit `BGRA` (`shape[2] == 4`) and matches the window client size
-        (e.g. 3840x2160 Native 4K Half-SBS), `SetDIBitsToDevice` transfers directly into the DWM
-        32bpp surface with zero 24->32bpp pixel unpacking and zero stride padding!
-        """
+    def _ensure_dib_section(self, w: int, h: int) -> bool:
+        """Allocate/reuse a kernel-mapped 32bpp top-down CreateDIBSection for fast BitBlt(SRCCOPY)."""
+        if self._dib_hbmp and self._dib_w == w and self._dib_h == h and self._dib_bits_ptr:
+            return True
+        if not self._mem_dc:
+            return False
+        self._release_dib_section()
+        self._bmi.biBitCount = 32
+        self._bmi.biWidth = w
+        self._bmi.biHeight = -h  # negative = top-down DIB
+        self._bmi.biSizeImage = w * h * 4
+        bits_ptr = ctypes.c_void_p()
+        DIB_RGB_COLORS = 0
+        hbmp = self.gdi32.CreateDIBSection(
+            self._mem_dc,
+            ctypes.byref(self._bmi),
+            DIB_RGB_COLORS,
+            ctypes.byref(bits_ptr),
+            None,
+            0,
+        )
+        if not hbmp or not bits_ptr.value:
+            return False
+        old_obj = self.gdi32.SelectObject(self._mem_dc, hbmp)
+        self._dib_hbmp = hbmp
+        self._dib_old_obj = old_obj
+        self._dib_bits_ptr = int(bits_ptr.value)
+        self._dib_w = w
+        self._dib_h = h
+        return True
+
+    def present(self, img_uint8: np.ndarray) -> None:
+        """Blit 32-bit BGRA or 24-bit BGR uint8 image to window using persistent CreateDIBSection + BitBlt (0% GPU)."""
         if self.closed:
             return
         self.user32.GetClientRect(self.hwnd, ctypes.byref(self._rect))
@@ -728,8 +811,13 @@ class Win32BorderlessPresenter:
             src_h, src_w = dst_h, dst_w
 
         if channels == 4:
-            # 32-bit BGRA rows are always 4-byte aligned and match Windows DWM native format
             buf = img_uint8 if img_uint8.flags.c_contiguous else np.ascontiguousarray(img_uint8)
+            if self._ensure_dib_section(src_w, src_h):
+                # Copy into kernel-mapped 32bpp DIBSection + native BitBlt(SRCCOPY) (skips SetDIBitsToDevice marshal!)
+                SRCCOPY = 0x00CC0020
+                ctypes.memmove(self._dib_bits_ptr, buf.ctypes.data, src_w * src_h * 4)
+                self.gdi32.BitBlt(self.hdc, 0, 0, src_w, src_h, self._mem_dc, 0, 0, SRCCOPY)
+                return
             self._bmi.biBitCount = 32
         else:
             stride = src_w * 3
@@ -761,6 +849,13 @@ class Win32BorderlessPresenter:
             if getattr(self, "_hid_cursor", False):
                 self.user32.ShowCursor(True)
                 self._hid_cursor = False
+            self._release_dib_section()
+            if getattr(self, "_mem_dc", None):
+                try:
+                    self.gdi32.DeleteDC(self._mem_dc)
+                except Exception:
+                    pass
+                self._mem_dc = None
             self.user32.ReleaseDC(self.hwnd, self.hdc)
             self.user32.DestroyWindow(self.hwnd)
             try:
