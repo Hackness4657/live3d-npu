@@ -799,6 +799,223 @@ def _select_amd_ep_devices(ort) -> Tuple[List[Any], List[Any]]:
     return vai_all, cpu_devs
 
 
+def _apply_amd_winml_session_options(
+    ort,
+    so: Any,
+    strat_id: str,
+    npu_devs: List[Any],
+    config_path: Optional[Path] = None,
+) -> None:
+    """Configure ORT SessionOptions for an AMD WinML Plugin EP strategy.
+
+    NOTE: Never call `add_provider_for_devices` on `CPUExecutionProvider` — CPU EP is built-in
+    and automatically appended as fallback by ORT; passing CPU to `add_provider_for_devices`
+    can trigger native errors on ORT 1.25 + WinML 1.8.
+    """
+    if strat_id == "winml_prefer_npu":
+        policy = getattr(getattr(ort, "OrtExecutionProviderDevicePolicy", None), "PREFER_NPU", None)
+        if policy is None:
+            raise RuntimeError("OrtExecutionProviderDevicePolicy.PREFER_NPU unavailable")
+        so.set_provider_selection_policy(policy)
+    elif strat_id == "winml_npu_dev":
+        if not npu_devs:
+            raise RuntimeError("No VitisAIExecutionProvider NPU device found")
+        so.add_provider_for_devices([npu_devs[0]], {})
+    elif strat_id == "winml_npu_dev_cfg":
+        if not npu_devs:
+            raise RuntimeError("No VitisAIExecutionProvider NPU device found")
+        opts: Dict[str, str] = {}
+        if config_path is not None and config_path.exists():
+            opts["config_file"] = str(config_path.resolve())
+        so.add_provider_for_devices([npu_devs[0]], opts)
+    else:
+        raise ValueError(f"Unknown WinML strategy: {strat_id}")
+
+
+def run_npu_compile_probe_cli(spec_path_str: str) -> int:
+    """Isolated worker entry (`--npu-compile-probe <spec.json>`) for AMD WinML compilation.
+
+    Running untested VitisAI EP compilation inside a child process guarantees that any native
+    C++ fatal abort (`0xC0000409` / `0xC0000005` inside `onnxruntime_vitisai_ep.dll`) only
+    terminates this worker and NEVER crashes the main `Live3D-NPU.exe` GUI application.
+    """
+    import onnxruntime as ort
+
+    os.environ.setdefault("Runtime.disable_residency_controller", "false")
+    result: Dict[str, Any] = {
+        "ok": False,
+        "npu_active": False,
+        "npu_nodes": 0,
+        "cpu_nodes": 0,
+        "gpu_nodes": 0,
+        "npu_ms": 0.0,
+        "cpu_ms": 0.0,
+        "used_ctx": False,
+        "providers": [],
+        "error": "",
+    }
+    try:
+        spec = json.loads(Path(spec_path_str).read_text(encoding="utf-8"))
+        model_path = Path(spec["model_path"])
+        ctx_out_path = Path(spec["ctx_out_path"])
+        strat_id = str(spec["strategy_id"])
+        use_compiler = bool(spec.get("use_compiler", False))
+        cfg_str = spec.get("config_path") or ""
+        config_path = Path(cfg_str) if cfg_str else None
+        cache_dir = Path(spec["cache_dir"])
+        cache_key = str(spec["cache_key"])
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
+        npu_devs, _ = _select_amd_ep_devices(ort)
+        prof_prefix = str((cache_dir / f"_prof_{cache_key}_{strat_id}").resolve())
+
+        target_file = model_path
+        created_ctx = False
+
+        if strat_id.startswith("winml_"):
+            if use_compiler and hasattr(ort, "ModelCompiler"):
+                comp_opts = ort.SessionOptions()
+                comp_opts.log_severity_level = 2
+                _apply_amd_winml_session_options(ort, comp_opts, strat_id, npu_devs, config_path)
+                if ctx_out_path.exists():
+                    ctx_out_path.unlink(missing_ok=True)
+                compiler = ort.ModelCompiler(comp_opts, str(model_path))
+                compiler.compile_to_file(str(ctx_out_path))
+                if ctx_out_path.exists() and ctx_out_path.stat().st_size > 0:
+                    target_file = ctx_out_path
+                    created_ctx = True
+
+            run_opts = ort.SessionOptions()
+            run_opts.log_severity_level = 2
+            run_opts.enable_profiling = True
+            run_opts.profile_file_prefix = prof_prefix
+            _apply_amd_winml_session_options(ort, run_opts, strat_id, npu_devs, config_path)
+            sess = ort.InferenceSession(str(target_file), sess_options=run_opts)
+        else:
+            # Legacy native Ryzen AI VitisAIExecutionProvider
+            vai_opts: Dict[str, str] = {
+                "cache_dir": str(cache_dir.resolve()),
+                "cache_key": cache_key,
+                "enable_cache_file_io_in_mem": "0",
+            }
+            if strat_id == "legacy_vitisai_cfg" and config_path is not None and config_path.exists():
+                vai_opts["config_file"] = str(config_path.resolve())
+            run_opts = ort.SessionOptions()
+            run_opts.log_severity_level = 2
+            run_opts.enable_profiling = True
+            run_opts.profile_file_prefix = prof_prefix
+            sess = ort.InferenceSession(
+                str(model_path),
+                sess_options=run_opts,
+                providers=["VitisAIExecutionProvider", "CPUExecutionProvider"],
+                provider_options=[vai_opts, {}],
+            )
+
+        info = _profile_ort_session_offload(sess, f"{strat_id}{'_mc' if use_compiler else '_direct'}")
+        result.update(info)
+        result["ok"] = True
+        result["used_ctx"] = created_ctx and bool(info.get("npu_active"))
+        try:
+            result["providers"] = list(sess.get_providers())
+        except Exception:
+            pass
+        if created_ctx and not info.get("npu_active"):
+            ctx_out_path.unlink(missing_ok=True)
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+
+    print("PROBE_JSON:" + json.dumps(result), flush=True)
+    return 0
+
+
+def _run_amd_probe_subprocess(spec: Dict[str, Any], timeout_sec: float = 120.0) -> Dict[str, Any]:
+    """Run one AMD WinML compile/profile probe inside an isolated child process."""
+    from live3d.runtime_paths import is_frozen
+
+    cache_dir = Path(spec["cache_dir"])
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    spec_path = cache_dir / f"_probe_spec_{spec['cache_key']}_{os.getpid()}.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    if is_frozen():
+        cmd = [sys.executable, "--npu-compile-probe", str(spec_path)]
+    else:
+        main_py = Path(__file__).resolve().parent.parent / "main.py"
+        cmd = [sys.executable, str(main_py), "--npu-compile-probe", str(spec_path)]
+
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            creationflags=creationflags,
+        )
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith("PROBE_JSON:"):
+                parsed = json.loads(line[len("PROBE_JSON:") :])
+                parsed["returncode"] = proc.returncode
+                return parsed
+
+        rc = proc.returncode
+        hex_rc = f"0x{(rc & 0xFFFFFFFF):08X}" if rc != 0 else "0"
+        tail = " | ".join(
+            [ln.strip() for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines() if ln.strip()][-4:]
+        )
+        return {
+            "ok": False,
+            "npu_active": False,
+            "returncode": rc,
+            "error": f"Worker crashed/exited ({hex_rc}): {tail or 'native DLL abort'}",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "npu_active": False,
+            "returncode": -1,
+            "error": f"Compile timed out after {int(timeout_sec)}s",
+        }
+    except Exception as exc:
+        return {"ok": False, "npu_active": False, "returncode": -1, "error": str(exc)}
+    finally:
+        try:
+            spec_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _build_fast_cpu_session(ort, model_path: Path, reason: str = ""):
+    """Build an optimized multi-threaded 0%-GPU CPU fallback session (AVX-512 / Zen 5 tuned)."""
+    so = ort.SessionOptions()
+    so.log_severity_level = 2
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    cpu_cnt = os.cpu_count() or 8
+    so.intra_op_num_threads = min(12, max(4, cpu_cnt // 2))
+    so.inter_op_num_threads = 1
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    sess = ort.InferenceSession(
+        str(model_path),
+        sess_options=so,
+        providers=["CPUExecutionProvider"],
+    )
+    _set_session_npu_info(
+        sess,
+        {
+            "npu_active": False,
+            "npu_nodes": 0,
+            "cpu_nodes": 1,
+            "gpu_nodes": 0,
+            "npu_ms": 0.0,
+            "cpu_ms": 0.0,
+            "strategy": "cpu_fallback",
+            "reason": reason,
+        },
+    )
+    return sess
+
+
 def _build_amd_npu_session(
     model_path: Path,
     config_path: Path,
@@ -813,26 +1030,23 @@ def _build_amd_npu_session(
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Use a v21 cache key so stale v2.0.x CPU-only *_ctx.onnx caches are never reused!
-    v21_key = f"{cache_key}_v21"
-    ctx_in_cache = cache_dir / f"{v21_key}_ctx.onnx"
-    ctx_meta_path = cache_dir / f"{v21_key}_ctx.meta.json"
-    ctx_beside = model_path.with_name(f"{model_path.stem}_ctx.onnx")
-    prof_prefix = str((cache_dir / f"_prof_{v21_key}").resolve())
+    # Fresh v211 cache key so older caches or broken strategies are cleanly re-probed once
+    v211_key = f"{cache_key}_v211"
+    ctx_in_cache = cache_dir / f"{v211_key}_ctx.onnx"
+    meta_path = cache_dir / f"{v211_key}_probe.meta.json"
 
-    if enable_report:
-        os.environ["XLNX_ONNX_EP_REPORT_FILE"] = f"{v21_key}_report.json"
+    # Prefer sibling A16W8 QDQ quantized ONNX if bundled (AMD WinML 1.8 accelerates QDQ ViTs on NPU!)
+    qdq_candidate = model_path.with_name(f"{model_path.stem}_qdq.onnx")
+    candidate_models: List[Path] = []
+    if qdq_candidate.exists():
+        candidate_models.append(qdq_candidate)
+    candidate_models.append(model_path)
 
-    base_vai_opts = {
-        "cache_dir": str(cache_dir.resolve()),
-        "cache_key": v21_key,
-        "enable_cache_file_io_in_mem": "0",
-    }
-    cfg_vai_opts = dict(base_vai_opts)
-    if config_path.exists():
-        cfg_vai_opts["config_file"] = str(config_path.resolve())
+    model_sig = "|".join(
+        f"{p.name}:{p.stat().st_size}:{int(p.stat().st_mtime)}" for p in candidate_models if p.exists()
+    )
 
-    npu_devs, cpu_devs = _select_amd_ep_devices(ort)
+    npu_devs, _ = _select_amd_ep_devices(ort)
     is_plugin_ep = bool(_REGISTERED_LIBS.get("VitisAIExecutionProvider")) or bool(npu_devs)
     has_legacy_vai = "VitisAIExecutionProvider" in ort.get_available_providers()
 
@@ -842,178 +1056,156 @@ def _build_amd_npu_session(
             "Please install AMD NPU Driver (32.0.203.280+) or click 'One-Click Enable Windows NPU Runtime'."
         )
 
-    def _make_opts(enable_prof: bool = False):
+    def _load_verified_strategy(
+        target_model: Path, strat_id: str, npu_nodes: int, label: str
+    ):
         so = ort.SessionOptions()
         so.log_severity_level = 2
-        if enable_prof:
-            so.enable_profiling = True
-            so.profile_file_prefix = prof_prefix
-        return so
-
-    def _apply_winml_strategy(so, strat_id: str) -> None:
-        if strat_id == "winml_npu_dev_default":
-            so.add_provider_for_devices([npu_devs[0]], {})
-            if cpu_devs:
-                so.add_provider_for_devices([cpu_devs[0]], {})
-        elif strat_id == "winml_prefer_npu":
-            policy = getattr(getattr(ort, "OrtExecutionProviderDevicePolicy", None), "PREFER_NPU", None)
-            if policy is None:
-                raise RuntimeError("OrtExecutionProviderDevicePolicy.PREFER_NPU unavailable")
-            so.set_provider_selection_policy(policy)
-        elif strat_id == "winml_npu_dev_bf16_cfg":
-            so.add_provider_for_devices([npu_devs[0]], cfg_vai_opts)
-            if cpu_devs:
-                so.add_provider_for_devices([cpu_devs[0]], {})
-        elif strat_id == "winml_npu_dev_cache_opts":
-            so.add_provider_for_devices([npu_devs[0]], base_vai_opts)
-            if cpu_devs:
-                so.add_provider_for_devices([cpu_devs[0]], {})
-
-    def _try_winml_strategy(strat_id: str, use_compiler: bool, use_existing_ctx: bool):
-        target_file = model_path
-        created_ctx = False
-
-        if use_existing_ctx and ctx_in_cache.exists():
-            target_file = ctx_in_cache
-        elif use_existing_ctx and ctx_beside.exists():
-            target_file = ctx_beside
-        elif use_compiler and hasattr(ort, "ModelCompiler"):
-            comp_opts = _make_opts(enable_prof=False)
-            _apply_winml_strategy(comp_opts, strat_id)
-            if ctx_in_cache.exists():
-                try:
-                    ctx_in_cache.unlink()
-                except Exception:
-                    pass
-            print(f"[NPU:AMD-WinML] Compiling {model_path.name} ({strat_id}) -> {ctx_in_cache.name} ...")
-            compiler = ort.ModelCompiler(comp_opts, str(model_path))
-            compiler.compile_to_file(str(ctx_in_cache))
-            if ctx_in_cache.exists():
-                target_file = ctx_in_cache
-                created_ctx = True
-
-        run_opts = _make_opts(enable_prof=True)
-        _apply_winml_strategy(run_opts, strat_id)
-        sess = ort.InferenceSession(str(target_file), sess_options=run_opts)
-        info = _profile_ort_session_offload(sess, f"{strat_id}{'_mc' if use_compiler else '_direct'}")
-        print(
-            f"[NPU:AMD-WinML] {model_path.name} | {info['strategy']} -> "
-            f"NPU_ops={info['npu_nodes']} ({info['npu_ms']}ms), "
-            f"CPU_ops={info['cpu_nodes']} ({info['cpu_ms']}ms), GPU_ops={info['gpu_nodes']}"
+        if strat_id.startswith("winml_"):
+            _apply_amd_winml_session_options(ort, so, strat_id, npu_devs, config_path)
+            sess = ort.InferenceSession(str(target_model), sess_options=so)
+        else:
+            vai_opts: Dict[str, str] = {
+                "cache_dir": str(cache_dir.resolve()),
+                "cache_key": v211_key,
+                "enable_cache_file_io_in_mem": "0",
+            }
+            if strat_id == "legacy_vitisai_cfg" and config_path.exists():
+                vai_opts["config_file"] = str(config_path.resolve())
+            sess = ort.InferenceSession(
+                str(target_model),
+                sess_options=so,
+                providers=["VitisAIExecutionProvider", "CPUExecutionProvider"],
+                provider_options=[vai_opts, {}],
+            )
+        _set_session_npu_info(
+            sess,
+            {
+                "npu_active": True,
+                "npu_nodes": npu_nodes,
+                "cpu_nodes": 0,
+                "gpu_nodes": 0,
+                "npu_ms": 0.0,
+                "cpu_ms": 0.0,
+                "strategy": strat_id,
+            },
         )
+        return sess, label
 
-        if info["npu_active"]:
-            if created_ctx:
-                try:
-                    ctx_meta_path.write_text(
-                        json.dumps({"strategy": strat_id, "npu_nodes": info["npu_nodes"]}),
-                        encoding="utf-8",
-                    )
-                except Exception:
-                    pass
-            return sess, info, True
-
-        # Clean up bogus CPU-only context file so it never poisons subsequent attempts
-        if created_ctx:
-            try:
-                ctx_in_cache.unlink(missing_ok=True)
-            except Exception:
-                pass
-        return sess, info, False
-
-    fallback_sess = None
-    fallback_info: Optional[Dict[str, Any]] = None
-    last_exc: Optional[Exception] = None
-
-    # --- Fast Path: Reload verified cached EP Context if it already exists ---
-    if is_plugin_ep and npu_devs and ctx_in_cache.exists():
-        saved_strat = "winml_npu_dev_default"
-        if ctx_meta_path.exists():
-            try:
-                saved_strat = str(json.loads(ctx_meta_path.read_text(encoding="utf-8")).get("strategy", saved_strat))
-            except Exception:
-                pass
+    # --- Fast Path: Check cached probe result from an earlier verified run ---
+    if meta_path.exists():
         try:
-            sess, info, ok = _try_winml_strategy(saved_strat, use_compiler=False, use_existing_ctx=True)
-            if ok:
-                return sess, "AMD XDNA 2 NPU (WinML VitisAI)"
-            # Cached context didn't run on NPU (e.g. driver updated); discard and recompile
-            ctx_in_cache.unlink(missing_ok=True)
-            ctx_meta_path.unlink(missing_ok=True)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("sig") == model_sig and meta.get("vai_src") == vai_src:
+                if meta.get("npu_supported"):
+                    saved_target = Path(meta["target_file"])
+                    saved_strat = str(meta["strategy"])
+                    if saved_target.exists():
+                        lbl = (
+                            "AMD XDNA 2 NPU (WinML VitisAI)"
+                            if saved_strat.startswith("winml_")
+                            else "AMD XDNA NPU (VitisAI BF16)"
+                        )
+                        print(f"[NPU:AMD] Fast-loading verified NPU cache: {saved_target.name} ({saved_strat})")
+                        return _load_verified_strategy(
+                            saved_target, saved_strat, int(meta.get("npu_nodes", 1)), lbl
+                        )
+                else:
+                    reason = str(meta.get("reason", "0 NPU ops"))
+                    print(f"[NPU:AMD] Using cached safe CPU fallback for {model_path.name} ({reason})")
+                    return _build_fast_cpu_session(ort, model_path, reason=reason), "CPU Fallback (0 NPU ops)"
         except Exception as exc:
-            print(f"[NPU:AMD-WinML] Cached context reload note ({exc}); recompiling...")
-            ctx_in_cache.unlink(missing_ok=True)
-            ctx_meta_path.unlink(missing_ok=True)
+            print(f"[NPU:AMD] Cache meta reload note ({exc}); re-probing safely...")
+            meta_path.unlink(missing_ok=True)
 
-    # --- Path 1: Windows ML 1.8 / 2.0 Plugin EP (`onnxruntime_vitisai_ep.dll`) ---
-    # Must run BEFORE legacy `providers=[...]` because `register_execution_provider_library`
-    # also appends "VitisAIExecutionProvider" into `ort.get_available_providers()`!
+    # --- Safe Out-of-Process Strategy Probe (NEVER crashes the main GUI process!) ---
+    plan: List[Tuple[Path, str, bool]] = []
     if is_plugin_ep and npu_devs:
-        winml_plan = [
-            ("winml_npu_dev_default", True),
-            ("winml_prefer_npu", True),
-            ("winml_npu_dev_bf16_cfg", True),
-            ("winml_npu_dev_default", False),
-            ("winml_npu_dev_bf16_cfg", False),
-            ("winml_prefer_npu", False),
-        ]
-        for strat_id, use_mc in winml_plan:
-            try:
-                sess, info, ok = _try_winml_strategy(strat_id, use_compiler=use_mc, use_existing_ctx=False)
-                if ok:
-                    return sess, "AMD XDNA 2 NPU (WinML VitisAI)"
-                if fallback_sess is None and info.get("gpu_nodes", 0) == 0:
-                    fallback_sess, fallback_info = sess, info
-            except Exception as exc:
-                last_exc = exc
-                print(f"[NPU:AMD-WinML] Strategy {strat_id} (mc={use_mc}) note: {exc}")
+        for cand in candidate_models:
+            # AMD official WinML order: PREFER_NPU direct (run_clip.py), PREFER_NPU + ModelCompiler (run_model.py),
+            # explicit NPU device only (no CPU EP!), and explicit NPU device + config_file.
+            plan.append((cand, "winml_prefer_npu", False))
+            plan.append((cand, "winml_prefer_npu", True))
+            plan.append((cand, "winml_npu_dev", False))
+            plan.append((cand, "winml_npu_dev", True))
+            if config_path.exists():
+                plan.append((cand, "winml_npu_dev_cfg", False))
+    elif has_legacy_vai:
+        for cand in candidate_models:
+            plan.append((cand, "legacy_vitisai_default", False))
+            if config_path.exists():
+                plan.append((cand, "legacy_vitisai_cfg", False))
 
-    # --- Path 2: Native / Conda Ryzen AI VitisAIExecutionProvider ---
-    if has_legacy_vai:
-        legacy_variants = [
-            ("legacy_vitisai_default", dict(base_vai_opts)),
-            ("legacy_vitisai_bf16_cfg", dict(cfg_vai_opts)),
-        ]
-        for strat_id, vai_opts in legacy_variants:
-            try:
-                so = _make_opts(enable_prof=True)
-                target_file = ctx_beside if ctx_beside.exists() else model_path
-                if not ctx_beside.exists():
-                    so.add_session_config_entry("ep.context_enable", "1")
-                    so.add_session_config_entry("ep.context_file_path", str(ctx_in_cache))
-                    so.add_session_config_entry("ep.context_embed_mode", "1")
-                sess = ort.InferenceSession(
-                    str(target_file),
-                    sess_options=so,
-                    providers=["VitisAIExecutionProvider", "CPUExecutionProvider"],
-                    provider_options=[vai_opts, {}],
-                )
-                info = _profile_ort_session_offload(sess, strat_id)
-                print(
-                    f"[NPU:AMD-Legacy] {model_path.name} | {strat_id} -> "
-                    f"NPU_ops={info['npu_nodes']} ({info['npu_ms']}ms), CPU_ops={info['cpu_nodes']} ({info['cpu_ms']}ms)"
-                )
-                if info["npu_active"]:
-                    return sess, "AMD XDNA NPU (VitisAI BF16)"
-                if ctx_in_cache.exists():
-                    ctx_in_cache.unlink(missing_ok=True)
-                if fallback_sess is None and info.get("gpu_nodes", 0) == 0:
-                    fallback_sess, fallback_info = sess, info
-            except Exception as exc:
-                last_exc = exc
-                print(f"[NPU:AMD-Legacy] Strategy {strat_id} note: {exc}")
-
-    if fallback_sess is not None:
+    probe_notes: List[str] = []
+    for cand, strat_id, use_mc in plan:
         print(
-            f"[NPU:AMD] WARNING: {model_path.name} compiled with 0 NPU nodes "
-            f"(CPU_ops={fallback_info.get('cpu_nodes', 0) if fallback_info else '?'}). "
-            "Reporting honest CPU fallback."
+            f"[NPU:AMD-Probe] Testing {cand.name} | strategy={strat_id} (compiler={use_mc}) in isolated worker..."
         )
-        return fallback_sess, "AMD CPU Fallback (0 NPU ops)"
+        res = _run_amd_probe_subprocess(
+            {
+                "model_path": str(cand.resolve()),
+                "ctx_out_path": str(ctx_in_cache.resolve()),
+                "strategy_id": strat_id,
+                "use_compiler": use_mc,
+                "config_path": str(config_path.resolve()) if config_path.exists() else "",
+                "cache_dir": str(cache_dir.resolve()),
+                "cache_key": v211_key,
+            },
+            timeout_sec=120.0,
+        )
+        print(
+            f"[NPU:AMD-Probe] Result ({cand.name} / {strat_id} mc={use_mc}): "
+            f"ok={res.get('ok')} npu_active={res.get('npu_active')} "
+            f"NPU_ops={res.get('npu_nodes', 0)} ({res.get('npu_ms', 0)}ms) "
+            f"CPU_ops={res.get('cpu_nodes', 0)} ({res.get('cpu_ms', 0)}ms) "
+            f"GPU_ops={res.get('gpu_nodes', 0)} err={res.get('error', '')}"
+        )
 
-    raise RuntimeError(
-        f"AMD Ryzen AI NPU session init failed ({vai_src}): {last_exc or 'no active provider'}"
-    )
+        if res.get("ok") and res.get("npu_active"):
+            target_file = ctx_in_cache if (res.get("used_ctx") and ctx_in_cache.exists()) else cand
+            lbl = (
+                "AMD XDNA 2 NPU (WinML VitisAI)"
+                if strat_id.startswith("winml_")
+                else "AMD XDNA NPU (VitisAI BF16)"
+            )
+            try:
+                meta_path.write_text(
+                    json.dumps(
+                        {
+                            "sig": model_sig,
+                            "vai_src": vai_src,
+                            "npu_supported": True,
+                            "strategy": strat_id,
+                            "target_file": str(target_file.resolve()),
+                            "npu_nodes": int(res.get("npu_nodes", 1)),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            return _load_verified_strategy(target_file, strat_id, int(res.get("npu_nodes", 1)), lbl)
+
+        err_short = res.get("error") or f"0 NPU ops (CPU={res.get('cpu_nodes', 0)}, GPU={res.get('gpu_nodes', 0)})"
+        probe_notes.append(f"{cand.name}/{strat_id}: {err_short}")
+
+    summary = probe_notes[0] if probe_notes else "no active NPU ops"
+    print(f"[NPU:AMD] All NPU probes finished for {model_path.name} with 0 NPU ops ({summary}). Using fast CPU fallback.")
+    try:
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "sig": model_sig,
+                    "vai_src": vai_src,
+                    "npu_supported": False,
+                    "reason": summary[:240],
+                }
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return _build_fast_cpu_session(ort, model_path, reason=summary[:240]), "CPU Fallback (0 NPU ops)"
 
 
 def _build_intel_npu_session(model_path: Path, cache_dir: Path):
@@ -1297,6 +1489,8 @@ def benchmark_and_warmup_npu(
     d_tag = f"NPU:{d_info['npu_nodes']}" if d_info.get("npu_active") else "CPU"
     s_tag = f"NPU:{s_info['npu_nodes']}" if s_info.get("npu_active") else "Fast-0%GPU"
     detail_lbl = f"{provider_lbl} [Depth:{d_tag} | Stereo:{s_tag}]"
+    if not d_info.get("npu_active") and d_info.get("reason"):
+        detail_lbl += " (details: live3d.log)"
 
     tot_ms = max(0.5, avg_d_ms + avg_s_ms)
     est_fps = 1000.0 / tot_ms

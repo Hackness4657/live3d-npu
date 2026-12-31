@@ -28,7 +28,7 @@ jobs:
           python -m venv .venv_export
           .\.venv_export\Scripts\python -m pip install --upgrade pip
           .\.venv_export\Scripts\pip install --index-url https://download.pytorch.org/whl/cpu torch
-          .\.venv_export\Scripts\pip install transformers onnx onnxscript safetensors pillow numpy
+          .\.venv_export\Scripts\pip install transformers onnx onnxscript onnxruntime safetensors pillow numpy
           $out = .\.venv_export\Scripts\python export_model.py --bundle-installer-models 2>&1
           $code = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
@@ -135,42 +135,38 @@ jobs:
           name: Live3D-NPU-Portable-Win64
           path: dist/Live3D-NPU-Portable-Win64.zip
 
-      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.1.0)
+      - name: Publish Consumer Single-EXE Installer to GitHub Releases (v2.1.1)
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $tag = "v2.1.0"
+          $tag = "v2.1.1"
           $notes = @'
-          ## Live 3D NPU v2.1.0 — True AMD WinML NPU Offload, Zero-Lag Stereo & Bulletproof Click-Through!
+          ## Live 3D NPU v2.1.1 — Crash-Proof AMD WinML NPU Sandbox, A16W8 QDQ Depth & Persistent Diagnostics
 
-          ### ⚡ Performance & True NPU Offload (Fixes 0% NPU / High CPU Lag)
-          - **Fixed AMD Windows ML 1.8/2.0 Plugin EP silent CPU fallback**:
-            - Routed Windows 11 AppX `VitisAIExecutionProvider` (`onnxruntime_vitisai_ep.dll`) directly through ORT's Plugin EP Device API (`add_provider_for_devices` / `PREFER_NPU` + `ort.ModelCompiler`) instead of the legacy Conda path, with clean v2.1 EP context cache (`_v21_ctx.onnx`) and strict 0% GPU exclusion.
-            - Added real **ONNX Runtime Profiler verification** on session load to count actual NPU vs CPU kernels and display honest per-stage latency (`D:XXms S:XXms`) in the 3D HUD & Benchmark!
-            - Re-exported `Depth-Anything-V2-Small` with `attn_implementation="eager"` for clean VAIML / NPU partitioning.
-          - **Fast 2.5ms Zero-GPU Stereo Safety Net (`FastZeroGPUStereoSynthesizer`)**:
-            - If Stage 2's 300-node MPI ONNX graph ever declines NPU partitioning on a given EP build, automatically switches Stage 2 to a vectorized 0%-GPU OpenCV AVX2 stereo synthesizer with asymmetric foreground dilation (~2.5ms vs ~350ms on CPU!), eliminating lag and CPU spikes while keeping GPU 100% free for games (e.g., FFXIV).
-          - **Gaming Profile (`🎮 遊戲低延遲`)**: Enables `depth_stride=2` automatically for ultra-fluid gameplay.
-
-          ### 🖱️ Bulletproof Windows 11 Click-Through Mode (穿透模式修復)
-          - **Fixed click-through failing to pass mouse clicks through to desktop/games**:
-            - Added `WM_NCHITTEST -> HTTRANSPARENT` and `WM_MOUSEACTIVATE -> MA_NOACTIVATE` in Win32 WndProc.
-            - Creates overlay hidden first, applies `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` via `SetWindowLongPtrW` + `SetLayeredWindowAttributes(alpha=254)` + `SWP_FRAMECHANGED`, then reveals with `SW_SHOWNOACTIVATE` (never steals focus!).
-            - Supports **instant live click-through toggling** in GUI without restarting 3D, preserves click-through state when clicking ZIMO M1 / XREAL Aura presets, and is verified by live Windows `WindowFromPoint` kernel hit-testing in CI `--self-test`!
+          ### 🛡️ Fixed Native Crash on Warmup / Benchmark (一鍵預熱閃退徹底修復)
+          - **Removed invalid `add_provider_for_devices([cpu_devs[0]], {})` call** (ORT built-in CPU fallback is automatic; passing CPU to the Plugin EP API caused native crashes on ORT 1.25 + AMD WinML 1.8).
+          - **Crash-Proof Out-of-Process NPU Compile Sandbox (`--npu-compile-probe`)**:
+            - Every AMD WinML compilation strategy (`PREFER_NPU` direct, `PREFER_NPU + ModelCompiler`, NPU-only device) now runs inside an isolated child worker process first.
+            - Even if `onnxruntime_vitisai_ep.dll` triggers a native C++ abort (`0xC0000409` / `0xC0000005`), **ONLY the worker exits** — the main `Live3D-NPU.exe` app **NEVER crashes**, logs the exact code to `%LOCALAPPDATA%\Live3D-NPU\live3d.log`, and seamlessly advances to the next safe strategy or fast 0%-GPU fallback!
+          - **Bundled A16W8 QDQ Depth Model (`da2_small_224x392_qdq.onnx`)**:
+            - Statically quantized (`QUInt16` activations + symmetric `QInt8` weights, verified Pearson correlation >= 0.85 vs FP32) matching AMD's official WinML 1.8 ViT NPU recipe (`clip-vit-base-patch16`), probed first on AMD WinML 1.8!
+          - **Zero-GPU Fast Stereo (`FastZeroGPUStereoSynthesizer`, ~2.5ms) + Multi-Threaded Zen 5 CPU Fallback**:
+            - Eliminates the 3 FPS bottleneck completely even if an EP declines Stage 2 MPI, keeping GPU 100% free for games (e.g. FFXIV).
+          - **Bulletproof Windows 11 Click-Through Mode** (verified by live `WindowFromPoint` CI hit-testing).
 
           ### 🚀 Upgrade
-          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (keeps all your settings), and press **`Alt + G`** to enjoy silky-smooth Windows in 3D!
+          Download **`Live3D-NPU-Setup.exe`**, run to upgrade in-place (keeps all your settings), then click **"🔥 預熱 NPU 與速度實測"** or press **`Alt + G`**!
           '@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" --clobber
-            gh release edit $tag --title "Live 3D NPU v2.1.0 — True AMD XDNA 2 & Intel NPU Offload + Click-Through Fix" --notes $notes
+            gh release edit $tag --title "Live 3D NPU v2.1.1 — Crash-Proof AMD WinML NPU Sandbox + A16W8 QDQ" --notes $notes
           } else {
             gh release create $tag "dist\installer\Live3D-NPU-Setup.exe" "dist\Live3D-NPU-Portable-Win64.zip" `
               --target "${{ github.sha }}" `
-              --title "Live 3D NPU v2.1.0 — True AMD XDNA 2 & Intel NPU Offload + Click-Through Fix" `
+              --title "Live 3D NPU v2.1.1 — Crash-Proof AMD WinML NPU Sandbox + A16W8 QDQ" `
               --notes $notes
           }

@@ -17,11 +17,43 @@ import sys
 from pathlib import Path
 
 # In a console=False consumer Windows GUI .exe, sys.stdout/sys.stderr are None unless piped.
-# Redirecting None streams to devnull prevents third-party C++/Python libraries from crashing on .write().
-if sys.stdout is None:
-    sys.stdout = open(os.devnull, "w", encoding="utf-8")
-if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+# Redirecting None streams to persistent `live3d.log` captures all NPU probe & runtime diagnostics
+# (and prevents third-party libraries from crashing on .write()).
+def _init_gui_log_streams() -> None:
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    # Skip opening the shared GUI log file inside internal worker subprocesses
+    if any(
+        fl in sys.argv[1:]
+        for fl in ("--winml-ep-probe", "--npu-compile-probe", "--cursor-watchdog", "--restore-cursor")
+    ):
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        if sys.stderr is None:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        return
+    log_stream = None
+    try:
+        from live3d.runtime_paths import get_app_data_dir
+
+        log_dir = get_app_data_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "live3d.log"
+        # Cap log file at ~1 MB by rotating on fresh GUI launch
+        mode = "w" if (not log_path.exists() or log_path.stat().st_size > 1_000_000) else "a"
+        log_stream = open(log_path, mode, encoding="utf-8", errors="replace", buffering=1)
+        import datetime
+
+        log_stream.write(f"\n=== Live 3D NPU session start {datetime.datetime.now().isoformat(timespec='seconds')} ===\n")
+    except Exception:
+        log_stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = log_stream
+    if sys.stderr is None:
+        sys.stderr = log_stream
+
+
+_init_gui_log_streams()
 
 
 def _handle_early_internal_flags() -> None:
@@ -34,6 +66,13 @@ def _handle_early_internal_flags() -> None:
         from live3d.npu_provider import run_winml_ep_probe_cli
 
         sys.exit(run_winml_ep_probe_cli())
+
+    if "--npu-compile-probe" in argv:
+        idx = argv.index("--npu-compile-probe")
+        spec_path = argv[idx + 1] if idx + 1 < len(argv) else ""
+        from live3d.npu_provider import run_npu_compile_probe_cli
+
+        sys.exit(run_npu_compile_probe_cli(spec_path))
 
     if "--cursor-watchdog" in argv:
         idx = argv.index("--cursor-watchdog")
