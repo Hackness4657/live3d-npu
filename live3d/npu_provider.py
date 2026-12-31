@@ -900,6 +900,7 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
         "gpu_nodes": 0,
         "npu_ms": 0.0,
         "cpu_ms": 0.0,
+        "measured_ms": 0.0,
         "used_ctx": False,
         "providers": [],
         "error": "",
@@ -916,9 +917,10 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
         cache_key = str(spec["cache_key"])
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-        vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
+        ensure_vitisai_provider_registered(show_ui=False)
         npu_devs, _ = _select_amd_ep_devices(ort)
         prof_prefix = str((cache_dir / f"_prof_{cache_key}_{strat_id}").resolve())
+        cpu_threads = min(8, max(4, (os.cpu_count() or 8) // 2))
 
         target_file = model_path
         created_ctx = False
@@ -943,6 +945,8 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
 
             run_opts = ort.SessionOptions()
             run_opts.log_severity_level = 2
+            run_opts.intra_op_num_threads = cpu_threads
+            run_opts.inter_op_num_threads = 1
             run_opts.enable_profiling = True
             run_opts.profile_file_prefix = prof_prefix
             _apply_amd_winml_session_options(ort, run_opts, strat_id, npu_devs, config_path)
@@ -958,6 +962,8 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
                 vai_opts["config_file"] = str(config_path.resolve())
             run_opts = ort.SessionOptions()
             run_opts.log_severity_level = 2
+            run_opts.intra_op_num_threads = cpu_threads
+            run_opts.inter_op_num_threads = 1
             run_opts.enable_profiling = True
             run_opts.profile_file_prefix = prof_prefix
             sess = ort.InferenceSession(
@@ -971,6 +977,14 @@ def run_npu_compile_probe_cli(spec_path_str: str) -> int:
         result.update(info)
         result["ok"] = True
         result["used_ctx"] = created_ctx and bool(info.get("npu_active"))
+        if info.get("npu_active"):
+            # Measure steady-state unprofiled wall-clock latency across 3 runs
+            feeds = _make_dummy_feeds(sess)
+            sess.run(None, feeds)
+            t_m0 = time.perf_counter()
+            for _ in range(3):
+                sess.run(None, feeds)
+            result["measured_ms"] = round(((time.perf_counter() - t_m0) * 1000.0) / 3.0, 2)
         try:
             result["providers"] = list(sess.get_providers())
         except Exception:
@@ -1084,31 +1098,30 @@ def _build_amd_npu_session(
     vai_ready, vai_src = ensure_vitisai_provider_registered(show_ui=False)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Fresh v212 cache key so older caches or broken strategies are cleanly re-probed once
-    v212_key = f"{cache_key}_v212"
-    ctx_in_cache = cache_dir / f"{v212_key}_ctx.onnx"
-    meta_path = cache_dir / f"{v212_key}_probe.meta.json"
+    # Fresh v220 cache key so v2.2.0 INT8 (u8s8) & fast 168x294 models are benchmark-selected cleanly
+    v220_key = f"{cache_key}_v220"
+    meta_path = cache_dir / f"{v220_key}_probe.meta.json"
 
-    # Candidate model priority for AMD WinML Store EP (`2.1000.81.0` / `1.8.80.0`):
+    # Candidate model priority for AMD XDNA 2 WinML Store EP (`2.1000.81.0` / `1.8.80.0`):
     #   1. Pre-compiled genuine EPContext (`*_ctx.onnx` beside model, loads in <0.9s!)
-    #   2. Static QDQ A16W8 (`*_qdq.onnx`: QUInt16 activations + QInt8 weights)
-    #   3. Static QDQ A8W8  (`*_u8s8.onnx`: QUInt8 activations + QInt8 weights, X2 DPU native!)
+    #   2. Static QDQ A8W8  (`*_u8s8.onnx`: QUInt8 activations + QInt8 weights — XDNA 2 X2 INT8 native & AVX2 Q/DQ!)
+    #   3. Static QDQ A16W8 (`*_qdq.onnx` : QUInt16 activations + QInt8 weights — high dynamic range fallback)
     #   4. Original FP32 ONNX
     ctx_beside = model_path.with_name(f"{model_path.stem}_ctx.onnx")
-    qdq_a16w8 = model_path.with_name(f"{model_path.stem}_qdq.onnx")
     qdq_u8s8 = model_path.with_name(f"{model_path.stem}_u8s8.onnx")
+    qdq_a16w8 = model_path.with_name(f"{model_path.stem}_qdq.onnx")
 
-    candidate_models: List[Path] = []
-    if _ctx_has_ep_context(ctx_beside):
-        candidate_models.append(ctx_beside)
-    if qdq_a16w8.exists():
-        candidate_models.append(qdq_a16w8)
-    if qdq_u8s8.exists():
-        candidate_models.append(qdq_u8s8)
-    candidate_models.append(model_path)
+    has_beside_ctx = _ctx_has_ep_context(ctx_beside)
+    qdq_candidates: List[Path] = [p for p in (qdq_u8s8, qdq_a16w8) if p.exists()]
+
+    sig_files: List[Path] = []
+    if has_beside_ctx:
+        sig_files.append(ctx_beside)
+    sig_files.extend(qdq_candidates)
+    sig_files.append(model_path)
 
     model_sig = "|".join(
-        f"{p.name}:{p.stat().st_size}:{int(p.stat().st_mtime)}" for p in candidate_models if p.exists()
+        f"{p.name}:{p.stat().st_size}:{int(p.stat().st_mtime)}" for p in sig_files if p.exists()
     )
 
     npu_devs, _ = _select_amd_ep_devices(ort)
@@ -1127,13 +1140,15 @@ def _build_amd_npu_session(
         _set_ucrt_env_var("Runtime.disable_residency_controller", "false")
         so = ort.SessionOptions()
         so.log_severity_level = 2
+        so.intra_op_num_threads = min(8, max(4, (os.cpu_count() or 8) // 2))
+        so.inter_op_num_threads = 1
         if strat_id.startswith("winml_"):
             _apply_amd_winml_session_options(ort, so, strat_id, npu_devs, config_path)
             sess = ort.InferenceSession(str(target_model), sess_options=so)
         else:
             vai_opts: Dict[str, str] = {
                 "cache_dir": str(cache_dir.resolve()),
-                "cache_key": v212_key,
+                "cache_key": v220_key,
                 "enable_cache_file_io_in_mem": "0",
             }
             if strat_id == "legacy_vitisai_cfg" and config_path.exists():
@@ -1172,7 +1187,10 @@ def _build_amd_npu_session(
                             if saved_strat.startswith("winml_")
                             else "AMD XDNA NPU (VitisAI BF16)"
                         )
-                        print(f"[NPU:AMD] Fast-loading verified NPU cache: {saved_target.name} ({saved_strat})")
+                        print(
+                            f"[NPU:AMD] Fast-loading verified NPU cache: {saved_target.name} "
+                            f"({saved_strat}, ~{meta.get('measured_ms', '?')}ms)"
+                        )
                         return _load_verified_strategy(
                             saved_target, saved_strat, int(meta.get("npu_nodes", 1)), lbl
                         )
@@ -1184,86 +1202,113 @@ def _build_amd_npu_session(
             print(f"[NPU:AMD] Cache meta reload note ({exc}); re-probing safely...")
             meta_path.unlink(missing_ok=True)
 
-    # --- Safe Out-of-Process Strategy Probe (NEVER crashes the main GUI process!) ---
-    plan: List[Tuple[Path, str, bool]] = []
-    if is_plugin_ep and npu_devs:
-        for cand in candidate_models:
-            already_ctx = _ctx_has_ep_context(cand)
-            if already_ctx:
-                # Pre-compiled EPContext loads directly via Plugin EP v2 NPU-only binding!
-                plan.append((cand, "winml_npu_dev", False))
-                plan.append((cand, "winml_prefer_npu", False))
-            else:
-                # Verified XDNA 2 WinML order:
-                # 1. Plugin EP v2 NPU-only binding (add_provider_for_devices([npu_dev], {}), NO CPU EP, NO custom config!)
-                # 2. PREFER_NPU policy (AMD official run_clip.py / run_model.py)
-                plan.append((cand, "winml_npu_dev", True))
-                plan.append((cand, "winml_npu_dev", False))
-                plan.append((cand, "winml_prefer_npu", True))
-                plan.append((cand, "winml_prefer_npu", False))
-    elif has_legacy_vai:
-        for cand in candidate_models:
-            plan.append((cand, "legacy_vitisai_default", False))
-            if config_path.exists():
-                plan.append((cand, "legacy_vitisai_cfg", False))
-
     probe_notes: List[str] = []
-    for cand, strat_id, use_mc in plan:
+
+    def _probe_one(cand: Path, strat_id: str, use_mc: bool, timeout_s: float = 120.0) -> Tuple[Dict[str, Any], Path]:
+        cand_ctx = cache_dir / f"{v220_key}_{cand.stem}_ctx.onnx"
         print(
             f"[NPU:AMD-Probe] Testing {cand.name} | strategy={strat_id} (compiler={use_mc}) in isolated worker..."
         )
         res = _run_amd_probe_subprocess(
             {
                 "model_path": str(cand.resolve()),
-                "ctx_out_path": str(ctx_in_cache.resolve()),
+                "ctx_out_path": str(cand_ctx.resolve()),
                 "strategy_id": strat_id,
                 "use_compiler": use_mc,
                 "config_path": str(config_path.resolve()) if config_path.exists() else "",
                 "cache_dir": str(cache_dir.resolve()),
-                "cache_key": v212_key,
+                "cache_key": f"{v220_key}_{cand.stem}",
             },
-            timeout_sec=120.0,
+            timeout_sec=timeout_s,
         )
         print(
             f"[NPU:AMD-Probe] Result ({cand.name} / {strat_id} mc={use_mc}): "
             f"ok={res.get('ok')} npu_active={res.get('npu_active')} ep_ctx={res.get('has_ep_context')} "
+            f"measured={res.get('measured_ms', 0)}ms "
             f"NPU_ops={res.get('npu_nodes', 0)} ({res.get('npu_ms', 0)}ms) "
             f"CPU_ops={res.get('cpu_nodes', 0)} ({res.get('cpu_ms', 0)}ms) "
             f"GPU_ops={res.get('gpu_nodes', 0)} err={res.get('error', '')}"
         )
+        if not (res.get("ok") and res.get("npu_active")):
+            err_short = res.get("error") or f"0 NPU ops (CPU={res.get('cpu_nodes', 0)}, GPU={res.get('gpu_nodes', 0)})"
+            probe_notes.append(f"{cand.name}/{strat_id}: {err_short}")
+        target_f = cand_ctx if (res.get("used_ctx") and _ctx_has_ep_context(cand_ctx)) else cand
+        return res, target_f
 
+    def _commit_winner(target_file: Path, strat_id: str, res: Dict[str, Any]):
+        lbl = (
+            "AMD XDNA 2 NPU (WinML VitisAI)"
+            if strat_id.startswith("winml_")
+            else "AMD XDNA NPU (VitisAI BF16)"
+        )
+        try:
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "sig": model_sig,
+                        "vai_src": vai_src,
+                        "npu_supported": True,
+                        "strategy": strat_id,
+                        "target_file": str(target_file.resolve()),
+                        "npu_nodes": int(res.get("npu_nodes", 1)),
+                        "measured_ms": float(res.get("measured_ms", 0.0)),
+                        "has_ep_context": bool(res.get("has_ep_context") or _ctx_has_ep_context(target_file)),
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return _load_verified_strategy(target_file, strat_id, int(res.get("npu_nodes", 1)), lbl)
+
+    # --- Safe Out-of-Process Strategy Probe (NEVER crashes the main GUI process!) ---
+    if is_plugin_ep and npu_devs:
+        # 1. Pre-compiled EPContext beside model (instant load)
+        if has_beside_ctx:
+            for strat_id in ("winml_npu_dev", "winml_prefer_npu"):
+                res, tf = _probe_one(ctx_beside, strat_id, False, timeout_s=45.0)
+                if res.get("ok") and res.get("npu_active"):
+                    return _commit_winner(tf, strat_id, res)
+
+        # 2. Static QDQ models: test INT8 u8s8 first; if >45ms and a16w8 also exists, compare and pick fastest!
+        qdq_winners: List[Tuple[float, Path, str, Dict[str, Any]]] = []
+        winml_strats = (
+            ("winml_npu_dev", True),
+            ("winml_npu_dev", False),
+            ("winml_prefer_npu", True),
+            ("winml_prefer_npu", False),
+        )
+        for q_cand in qdq_candidates:
+            for strat_id, use_mc in winml_strats:
+                res, tf = _probe_one(q_cand, strat_id, use_mc, timeout_s=120.0)
+                if res.get("ok") and res.get("npu_active"):
+                    ms = float(res.get("measured_ms") or 999.0)
+                    qdq_winners.append((ms, tf, strat_id, res))
+                    break
+            # Fast-accept if first QDQ candidate (u8s8 INT8) is already <= 45ms!
+            if qdq_winners and qdq_winners[0][0] <= 45.0:
+                break
+
+        if qdq_winners:
+            qdq_winners.sort(key=lambda item: item[0])
+            best_ms, best_tf, best_strat, best_res = qdq_winners[0]
+            print(f"[NPU:AMD] Selected fastest NPU QDQ model: {best_tf.name} ({best_ms:.1f} ms)")
+            return _commit_winner(best_tf, best_strat, best_res)
+
+        # 3. Pure FP32 ONNX (e.g. mpi_stereo_*.onnx): run 1 fast probe instead of 4 slow probes
+        res, tf = _probe_one(model_path, "winml_npu_dev", True, timeout_s=35.0)
         if res.get("ok") and res.get("npu_active"):
-            target_file = (
-                ctx_in_cache
-                if (res.get("used_ctx") and _ctx_has_ep_context(ctx_in_cache))
-                else cand
-            )
-            lbl = (
-                "AMD XDNA 2 NPU (WinML VitisAI)"
-                if strat_id.startswith("winml_")
-                else "AMD XDNA NPU (VitisAI BF16)"
-            )
-            try:
-                meta_path.write_text(
-                    json.dumps(
-                        {
-                            "sig": model_sig,
-                            "vai_src": vai_src,
-                            "npu_supported": True,
-                            "strategy": strat_id,
-                            "target_file": str(target_file.resolve()),
-                            "npu_nodes": int(res.get("npu_nodes", 1)),
-                            "has_ep_context": bool(res.get("has_ep_context") or _ctx_has_ep_context(target_file)),
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-            except Exception:
-                pass
-            return _load_verified_strategy(target_file, strat_id, int(res.get("npu_nodes", 1)), lbl)
+            return _commit_winner(tf, "winml_npu_dev", res)
 
-        err_short = res.get("error") or f"0 NPU ops (CPU={res.get('cpu_nodes', 0)}, GPU={res.get('gpu_nodes', 0)})"
-        probe_notes.append(f"{cand.name}/{strat_id}: {err_short}")
+    elif has_legacy_vai:
+        legacy_cands = ([ctx_beside] if has_beside_ctx else []) + qdq_candidates + [model_path]
+        for cand in legacy_cands:
+            for strat_id in ("legacy_vitisai_default", "legacy_vitisai_cfg"):
+                if strat_id == "legacy_vitisai_cfg" and not config_path.exists():
+                    continue
+                res, tf = _probe_one(cand, strat_id, False, timeout_s=120.0)
+                if res.get("ok") and res.get("npu_active"):
+                    return _commit_winner(tf, strat_id, res)
 
     summary = probe_notes[0] if probe_notes else "no active NPU ops"
     print(f"[NPU:AMD] All NPU probes finished for {model_path.name} with 0 NPU ops ({summary}). Using fast CPU fallback.")
@@ -1484,9 +1529,9 @@ def benchmark_and_warmup_npu(
     warmup_iters: int = 3,
     timed_iters: int = 10,
 ) -> Tuple[str, float, float, float]:
-    """Compile/warm NPU caches for both stages and measure real 0%-GPU inference latency.
+    """Compile/warm NPU caches for both stages and measure real decoupled 0%-GPU throughput.
 
-    Returns `(provider_label, avg_depth_ms, avg_stereo_ms, estimated_fps)`.
+    Returns `(provider_label, avg_depth_ms, avg_stereo_ms, decoupled_video_fps)`.
     """
     from live3d.npu_pipeline import FastZeroGPUStereoSynthesizer
     from live3d.runtime_paths import get_app_data_dir, get_resource_path
@@ -1525,14 +1570,15 @@ def benchmark_and_warmup_npu(
     d_h, d_w = d_shape[2], d_shape[3]
 
     use_fast_stereo = not s_info.get("npu_active", False)
-    fast_synth = FastZeroGPUStereoSynthesizer(s_h, s_w) if use_fast_stereo else None
-
-    if use_fast_stereo and fast_synth is not None:
-        dummy_rgb_u8 = np.random.randint(0, 255, (s_h, s_w, 3), dtype=np.uint8)
+    if use_fast_stereo:
+        # Benchmark at real Native 4K Half-SBS (1920x2160/eye -> 3840x2160) unless fast preset (640x360)
+        bench_h, bench_w = (1080, 960) if s_w <= 640 else (2160, 1920)
+        fast_synth = FastZeroGPUStereoSynthesizer(bench_h, bench_w)
+        dummy_bgr_u8 = np.random.randint(0, 255, (bench_h, bench_w, 3), dtype=np.uint8)
         dummy_disp_hw = np.full((d_h, d_w), 0.5, dtype=np.float32)
         for _ in range(max(1, warmup_iters)):
             d_sess.run(None, d_feeds)
-            fast_synth.synthesize_bgr(dummy_rgb_u8, dummy_disp_hw)
+            fast_synth.synthesize_bgr(dummy_bgr_u8, dummy_disp_hw)
 
         t0 = time.perf_counter()
         for _ in range(max(1, timed_iters)):
@@ -1541,8 +1587,9 @@ def benchmark_and_warmup_npu(
 
         t1 = time.perf_counter()
         for _ in range(max(1, timed_iters)):
-            fast_synth.synthesize_bgr(dummy_rgb_u8, dummy_disp_hw)
+            fast_synth.synthesize_bgr(dummy_bgr_u8, dummy_disp_hw)
         avg_s_ms = ((time.perf_counter() - t1) * 1000.0) / max(1, timed_iters)
+        s_tag = "FHD-0%GPU" if s_w <= 640 else "4K-0%GPU"
     else:
         s_feeds = {
             inp.name: np.random.rand(*[int(x) for x in inp.shape]).astype(np.float32)
@@ -1561,15 +1608,20 @@ def benchmark_and_warmup_npu(
         for _ in range(max(1, timed_iters)):
             s_sess.run(None, s_feeds)
         avg_s_ms = ((time.perf_counter() - t1) * 1000.0) / max(1, timed_iters)
+        s_tag = f"NPU:{s_info['npu_nodes']}"
 
-    d_tag = f"NPU:{d_info['npu_nodes']}" if d_info.get("npu_active") else "CPU"
-    s_tag = f"NPU:{s_info['npu_nodes']}" if s_info.get("npu_active") else "Fast-0%GPU"
+    depth_hz = 1000.0 / max(1.0, avg_d_ms)
+    d_tag = (
+        f"NPU:{d_info['npu_nodes']}@{depth_hz:.0f}Hz"
+        if d_info.get("npu_active")
+        else f"CPU@{depth_hz:.0f}Hz"
+    )
     detail_lbl = f"{provider_lbl} [Depth:{d_tag} | Stereo:{s_tag}]"
     if not d_info.get("npu_active") and d_info.get("reason"):
         detail_lbl += " (details: live3d.log)"
 
-    tot_ms = max(0.5, avg_d_ms + avg_s_ms)
-    est_fps = 1000.0 / tot_ms
+    # Decoupled dual-thread engine runs Stereo asynchronously at full video cadence (up to 60 FPS)
+    est_fps = min(60.0, 1000.0 / max(1.0, avg_s_ms))
     return detail_lbl, avg_d_ms, avg_s_ms, est_fps
 
 

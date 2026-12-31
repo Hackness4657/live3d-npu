@@ -16,10 +16,10 @@ from pathlib import Path
 
 PRESETS = {
     "desktop_hd": {"depth_h": 224, "depth_w": 392, "synth_h": 720, "synth_w": 1280, "planes": 13, "max_shift": 16},
-    "zimo_m1": {"depth_h": 224, "depth_w": 392, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "aura": {"depth_h": 224, "depth_w": 392, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
-    "fast": {"depth_h": 224, "depth_w": 392, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
-    "balanced": {"depth_h": 224, "depth_w": 364, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "zimo_m1": {"depth_h": 168, "depth_w": 294, "synth_h": 540, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "aura": {"depth_h": 168, "depth_w": 294, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
+    "fast": {"depth_h": 168, "depth_w": 294, "synth_h": 360, "synth_w": 640, "planes": 11, "max_shift": 10},
+    "balanced": {"depth_h": 168, "depth_w": 294, "synth_h": 600, "synth_w": 960, "planes": 13, "max_shift": 14},
     "sharp": {"depth_h": 224, "depth_w": 364, "synth_h": 800, "synth_w": 1280, "planes": 13, "max_shift": 18},
 }
 
@@ -46,7 +46,7 @@ def export_depth_onnx(model_id: str, height: int, width: int, out_path: Path) ->
     if height % 14 != 0 or width % 14 != 0:
         raise ValueError(
             f"Depth Anything V2 uses ViT patch size 14; height ({height}) and "
-            f"width ({width}) must both be multiples of 14 (e.g. 224x364 or 224x392)."
+            f"width ({width}) must both be multiples of 14 (e.g. 168x294 or 224x392)."
         )
 
     import torch
@@ -117,7 +117,7 @@ def export_stereo_onnx(
 
     print(
         f"[Export:StereoNPU] Exporting static {synth_w}x{synth_h} per-eye "
-        f"({planes} MPI planes, ±{max_shift}px, opset 17) -> {out_path}"
+        f"(disp={depth_w}x{depth_h}, {planes} MPI planes, ±{max_shift}px, opset 17) -> {out_path}"
     )
     _torch_onnx_export_static(
         model,
@@ -172,15 +172,18 @@ def export_depth_qdq_static(
     qdq_path: Path,
     height: int,
     width: int,
-    mode: str = "a16w8",
+    mode: str = "u8s8",
     calib_samples: int = 24,
 ) -> None:
-    """Export an AMD XDNA 2 WinML NPU-compatible Static QDQ quantized Depth-Anything-V2-Small model.
+    """Export an AMD XDNA 2 WinML NPU-optimized Static QDQ Depth-Anything-V2-Small model.
 
     Supports:
-      - `a16w8`: `QUInt16` activations + symmetric `QInt8` weights (per-tensor, high fidelity)
-      - `u8s8` : `QUInt8` activations + symmetric `QInt8` weights (per-tensor, XDNA 2 X2 DPU native)
-    Validates finite outputs and Pearson correlation >= 0.85 against FP32 before keeping the file.
+      - `u8s8` : `QUInt8` activations + symmetric `QInt8` weights (XDNA 2 X2 INT8 DPU native, fastest!)
+      - `a16w8`: `QUInt16` activations + symmetric `QInt8` weights (high dynamic range fallback)
+
+    Automatically attempts contiguous DPT+ViT multi-op QDQ fusion first (minimizing CPU<->NPU
+    partition roundtrips) while keeping DINOv2 LayerScale `Mul` in FP32, falling back to core
+    MAC ops if multi-sample correlation vs FP32 drops below threshold.
     """
     import numpy as np
     import onnxruntime as ort
@@ -208,10 +211,10 @@ def export_depth_qdq_static(
             img[2] = 0.75 - 0.45 * yy
             img[:, height // 3 : height * 5 // 6, width // 3 : width * 2 // 3] = 0.82
         elif kind == 1:
-            # Desktop / game UI panels over scene background
+            # Desktop / game UI panels over scene background (resolution-proportional)
             img[:] = 0.12 + 0.15 * xx
-            img[:, 20:140, 30:190] = 0.92
-            img[:, 50:200, 210:360] = 0.70
+            img[:, int(height * 0.09) : int(height * 0.62), int(width * 0.08) : int(width * 0.48)] = 0.92
+            img[:, int(height * 0.22) : int(height * 0.88), int(width * 0.54) : int(width * 0.92)] = 0.70
         elif kind == 2:
             # High-frequency spatial textures & edges
             img[0] = 0.5 + 0.35 * np.sin(xx * 18.0 + idx) * np.cos(yy * 12.0)
@@ -225,10 +228,10 @@ def export_depth_qdq_static(
             img[1] = np.clip(0.18 + 0.8 * rad, 0.0, 1.0)
             img[2] = np.clip(0.22 + 0.7 * rad, 0.0, 1.0)
         elif kind == 4:
-            # Dark cinema / game night scene with bright HUD highlights
+            # Dark cinema / MMO night scene with bright chat & HUD highlights
             img = rng.uniform(0.02, 0.25, size=(3, height, width)).astype(np.float32)
-            img[:, 10:36, 15:180] = 0.95
-            img[:, height - 45 : height - 8, 60:330] = 0.88
+            img[:, int(height * 0.05) : int(height * 0.17), int(width * 0.04) : int(width * 0.46)] = 0.95
+            img[:, int(height * 0.78) : int(height * 0.96), int(width * 0.12) : int(width * 0.84)] = 0.88
         else:
             img = rng.uniform(0.05, 0.95, size=(3, height, width)).astype(np.float32)
         norm = (np.clip(img, 0.0, 1.0) - mean) / std
@@ -247,38 +250,66 @@ def export_depth_qdq_static(
 
     act_type = QuantType.QUInt16 if mode == "a16w8" else QuantType.QUInt8
     prep_path = qdq_path.with_name(f"{qdq_path.stem}_prep.onnx")
+    # Tiers exclude `Mul` so DINOv2 ViT LayerScale (`1e-5`) & attention scaling remain exact FP32
+    qdq_tiers = [
+        ("fused_dpt_add", ["Conv", "MatMul", "Gemm", "Add", "Relu", "Clip", "Resize", "Concat"], 0.89),
+        ("fused_dpt", ["Conv", "MatMul", "Gemm", "Relu", "Clip", "Resize", "Concat"], 0.88),
+        ("core_mac", ["MatMul", "Gemm", "Conv"], 0.85),
+    ]
     try:
-        print(f"[Export:DepthQDQ] Quantizing {fp32_path.name} -> {mode.upper()} QDQ ({qdq_path.name}) ...")
+        print(f"[Export:DepthQDQ] Preprocessing {fp32_path.name} for {mode.upper()} QDQ ...")
         quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=False)
         src_for_q = prep_path if prep_path.exists() else fp32_path
-        quantize_static(
-            model_input=str(src_for_q),
-            model_output=str(qdq_path),
-            calibration_data_reader=_CalibReader(calib_samples),
-            quant_format=QuantFormat.QDQ,
-            activation_type=act_type,
-            weight_type=QuantType.QInt8,
-            per_channel=False,
-            op_types_to_quantize=["MatMul", "Gemm", "Conv"],
-            extra_options={
-                "ActivationSymmetric": False,
-                "WeightSymmetric": True,
-                "CalibMovingAverage": True,
-            },
-        )
-        # Validate numerical fidelity vs FP32 before bundling
-        test_in = {"pixel_values": _make_sample(0)}
-        ref_out = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"]).run(None, test_in)[0].reshape(-1)
-        q_out = ort.InferenceSession(str(qdq_path), providers=["CPUExecutionProvider"]).run(None, test_in)[0].reshape(-1)
-        if not np.isfinite(q_out).all():
-            raise RuntimeError(f"{mode.upper()} QDQ depth output contained non-finite values")
-        corr = float(np.corrcoef(ref_out, q_out)[0, 1])
-        print(
-            f"[Export:DepthQDQ] Verified OK ({mode.upper()}): {qdq_path.name} "
-            f"({qdq_path.stat().st_size / 1e6:.1f} MB, corr={corr:.4f})"
-        )
-        if corr < 0.85:
-            raise RuntimeError(f"{mode.upper()} QDQ depth correlation too low ({corr:.4f} < 0.85)")
+
+        ref_sess = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"])
+        eval_feeds = [{"pixel_values": _make_sample(i)} for i in (0, 1, 2)]
+        ref_outs = [ref_sess.run(None, fd)[0].reshape(-1) for fd in eval_feeds]
+
+        succeeded = False
+        last_err = ""
+        for tier_name, op_list, min_corr in qdq_tiers:
+            qdq_path.unlink(missing_ok=True)
+            try:
+                quantize_static(
+                    model_input=str(src_for_q),
+                    model_output=str(qdq_path),
+                    calibration_data_reader=_CalibReader(calib_samples),
+                    quant_format=QuantFormat.QDQ,
+                    activation_type=act_type,
+                    weight_type=QuantType.QInt8,
+                    per_channel=False,
+                    op_types_to_quantize=op_list,
+                    extra_options={
+                        "ActivationSymmetric": False,
+                        "WeightSymmetric": True,
+                        "CalibMovingAverage": True,
+                    },
+                )
+                q_sess = ort.InferenceSession(str(qdq_path), providers=["CPUExecutionProvider"])
+                corrs = []
+                for fd, ref_v in zip(eval_feeds, ref_outs):
+                    q_v = q_sess.run(None, fd)[0].reshape(-1)
+                    if not np.isfinite(q_v).all():
+                        raise RuntimeError("non-finite QDQ output")
+                    c = float(np.corrcoef(ref_v, q_v)[0, 1])
+                    if not np.isfinite(c):
+                        raise RuntimeError("degenerate constant QDQ output")
+                    corrs.append(c)
+                mean_corr = float(sum(corrs) / len(corrs))
+                if mean_corr < min_corr:
+                    raise RuntimeError(f"corr={mean_corr:.4f} < {min_corr}")
+                print(
+                    f"[Export:DepthQDQ] Verified OK ({mode.upper()} / {tier_name}): {qdq_path.name} "
+                    f"({qdq_path.stat().st_size / 1e6:.1f} MB, mean_corr={mean_corr:.4f})"
+                )
+                succeeded = True
+                break
+            except Exception as tier_exc:
+                last_err = f"{tier_name}: {tier_exc}"
+                print(f"[Export:DepthQDQ] Tier {tier_name} ({mode.upper()}) fallback -> next ({tier_exc})")
+
+        if not succeeded:
+            raise RuntimeError(last_err or "All QDQ tiers below correlation threshold")
     except Exception as exc:
         print(f"[Export:DepthQDQ] Skipped optional {mode.upper()} QDQ export: {exc}")
         qdq_path.unlink(missing_ok=True)
@@ -303,7 +334,7 @@ def main() -> None:
     parser.add_argument(
         "--bundle-installer-models",
         action="store_true",
-        help="Export shared 224x392 Depth ONNX (+ A16W8 & A8W8 Static QDQ for AMD WinML) + all 4 stereo MPI presets",
+        help="Export fast 168x294 + sharp 224x392 Depth ONNX (+ A8W8 & A16W8 Static QDQ) + all 4 stereo MPI presets",
     )
     parser.add_argument("--precompile", action="store_true", help="Compile on AMD XDNA 2 NPU now")
     parser.add_argument("--config", type=Path, default=Path("vai_ep_config.json"))
@@ -312,23 +343,25 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.bundle_installer_models:
-        shared_depth = Path("models") / "da2_small_224x392.onnx"
-        if not shared_depth.exists():
-            export_depth_onnx(args.model_id, 224, 392, shared_depth)
-        shared_depth_a16w8 = Path("models") / "da2_small_224x392_qdq.onnx"
-        if not shared_depth_a16w8.exists():
-            export_depth_qdq_static(shared_depth, shared_depth_a16w8, 224, 392, mode="a16w8")
-        shared_depth_u8s8 = Path("models") / "da2_small_224x392_u8s8.onnx"
-        if not shared_depth_u8s8.exists():
-            export_depth_qdq_static(shared_depth, shared_depth_u8s8, 224, 392, mode="u8s8")
+        for dh, dw in ((168, 294), (224, 392)):
+            fp32_p = Path("models") / f"da2_small_{dh}x{dw}.onnx"
+            if not fp32_p.exists():
+                export_depth_onnx(args.model_id, dh, dw, fp32_p)
+            u8s8_p = Path("models") / f"da2_small_{dh}x{dw}_u8s8.onnx"
+            if not u8s8_p.exists():
+                export_depth_qdq_static(fp32_p, u8s8_p, dh, dw, mode="u8s8")
+            a16w8_p = Path("models") / f"da2_small_{dh}x{dw}_qdq.onnx"
+            if not a16w8_p.exists():
+                export_depth_qdq_static(fp32_p, a16w8_p, dh, dw, mode="a16w8")
+
         for pname in ("desktop_hd", "zimo_m1", "aura", "fast"):
             pr = PRESETS[pname]
             sp = Path("models") / f"mpi_stereo_{pr['synth_w']}x{pr['synth_h']}_p{pr['planes']}.onnx"
             export_stereo_onnx(
                 synth_h=pr["synth_h"],
                 synth_w=pr["synth_w"],
-                depth_h=224,
-                depth_w=392,
+                depth_h=pr["depth_h"],
+                depth_w=pr["depth_w"],
                 planes=pr["planes"],
                 max_shift=pr["max_shift"],
                 out_path=sp,

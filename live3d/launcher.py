@@ -43,7 +43,7 @@ class RunConfig:
     windowed_preview: bool = False
     click_through: bool = False         # experimental single-screen click-through (default OFF)
     backend: str = "npu"                # "npu" (Auto AMD/Intel) | "amd_npu" | "intel_npu" | "cpu"
-    depth_model: Path = Path("models/da2_small_224x392.onnx")
+    depth_model: Path = Path("models/da2_small_168x294.onnx")
     stereo_model: Path = Path("models/mpi_stereo_960x540_p13.onnx")
     target_fps: int = 60
     params: Live3DParams = field(default_factory=Live3DParams)
@@ -74,13 +74,18 @@ def run_live_session(
     monitors = list_monitors()
     out_idx = max(1, min(cfg.output_monitor, len(monitors))) - 1
     out_mon = monitors[out_idx]
-    print(f"[Display] Output Monitor: {out_mon.label} | ClickThrough={cfg.click_through}")
+    print(
+        f"[Display] Output Monitor: {out_mon.label} ({out_mon.width}x{out_mon.height}) | "
+        f"ClickThrough={cfg.click_through}"
+    )
 
     engine = PureNPULive3DEngine(
         depth_model=cfg.depth_model,
         stereo_model=cfg.stereo_model,
         backend=cfg.backend,
         params=cfg.params,
+        output_width=out_mon.width,
+        output_height=out_mon.height,
     )
 
     cap = create_capture(

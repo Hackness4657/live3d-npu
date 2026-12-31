@@ -72,9 +72,9 @@ TEXT_MUTED = "#94A3B8"
 # Quality preset -> relative model path
 QUALITY_MODEL_MAP: Dict[str, Tuple[str, str]] = {
     "desktop_hd": ("models/da2_small_224x392.onnx", "models/mpi_stereo_1280x720_p13.onnx"),
-    "zimo_m1": ("models/da2_small_224x392.onnx", "models/mpi_stereo_960x540_p13.onnx"),
-    "aura": ("models/da2_small_224x392.onnx", "models/mpi_stereo_960x600_p13.onnx"),
-    "fast": ("models/da2_small_224x392.onnx", "models/mpi_stereo_640x360_p11.onnx"),
+    "zimo_m1": ("models/da2_small_168x294.onnx", "models/mpi_stereo_960x540_p13.onnx"),
+    "aura": ("models/da2_small_168x294.onnx", "models/mpi_stereo_960x600_p13.onnx"),
+    "fast": ("models/da2_small_168x294.onnx", "models/mpi_stereo_640x360_p11.onnx"),
 }
 
 
@@ -89,10 +89,11 @@ def _model_status_badge(path_str: str) -> Tuple[str, str]:
 
     cache_dir = get_app_data_dir() / "npu_cache"
     ctx_beside = p.with_name(f"{p.stem}_ctx.onnx")
-    ctx_cached = cache_dir / f"{p.stem}_bf16_ctx.onnx"
+    meta_v220 = cache_dir / f"{p.stem}_bf16_v220_probe.meta.json"
+    has_v220_ctx = cache_dir.exists() and any(cache_dir.glob(f"{p.stem}_bf16_v220*_ctx.onnx"))
     ov_cache = cache_dir / "openvino_npu"
     has_ov_blob = ov_cache.exists() and any(ov_cache.glob("*.blob"))
-    if ctx_beside.exists() or ctx_cached.exists() or has_ov_blob:
+    if ctx_beside.exists() or meta_v220.exists() or has_v220_ctx or has_ov_blob:
         return (tr("model_precompiled"), SUCCESS)
     return (tr("model_ready"), ACCENT)
 
@@ -236,9 +237,21 @@ class Live3DConsumerApp(ctk.CTk):
         self.osd_mode_var = ctk.StringVar(value=self.live_params.osd_mode)
 
         default_d, default_s = QUALITY_MODEL_MAP["zimo_m1"]
-        self.depth_model_var = ctk.StringVar(value=s.get("depth_model", default_d))
-        self.stereo_model_var = ctk.StringVar(value=s.get("stereo_model", default_s))
-        self.quality_var = ctk.StringVar(value=self._infer_quality_key(self.stereo_model_var.get()))
+        saved_s = s.get("stereo_model", default_s)
+        inferred_q = self._infer_quality_key(saved_s)
+        saved_d = s.get("depth_model", default_d)
+        if int(s.get("schema_version", 0) or 0) < 220:
+            # Seamlessly upgrade v2.1.x users on zimo_m1 / aura / fast to fast 168x294 INT8 NPU depth
+            if inferred_q in ("zimo_m1", "aura", "fast") and saved_d == "models/da2_small_224x392.onnx":
+                saved_d = QUALITY_MODEL_MAP[inferred_q][0]
+            if self.live_params.scene_profile == "gaming":
+                self.live_params.depth_stride = 1
+                self.live_params.ui_text_protection = True
+                self.ui_text_guard_var.set(True)
+
+        self.depth_model_var = ctk.StringVar(value=saved_d)
+        self.stereo_model_var = ctk.StringVar(value=saved_s)
+        self.quality_var = ctk.StringVar(value=inferred_q)
         self.backend_var = ctk.StringVar(value=s.get("backend", "npu"))
         self.stride_var = ctk.BooleanVar(value=(self.live_params.depth_stride == 2))
 
@@ -1160,7 +1173,7 @@ class Live3DConsumerApp(ctk.CTk):
                     provider=prov,
                     d_ms=d_ms,
                     s_ms=s_ms,
-                    tot_ms=d_ms + s_ms,
+                    tot_ms=s_ms,
                     fps=fps,
                 )
                 color = WARNING if "CPU Fallback" in prov else SUCCESS
@@ -1235,6 +1248,7 @@ class Live3DConsumerApp(ctk.CTk):
         )
         save_settings(
             {
+                "schema_version": 220,
                 "language": self.lang_code_var.get(),
                 "scene_profile": self.live_params.scene_profile,
                 "capture_mode": self.cap_mode_var.get(),

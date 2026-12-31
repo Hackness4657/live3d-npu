@@ -689,10 +689,32 @@ class Win32BorderlessPresenter:
         return not self.closed
 
     def present(self, bgr_uint8: np.ndarray) -> None:
-        """Blit BGR uint8 image to window using native GDI StretchDIBits (0% GPU compute)."""
+        """Blit BGR uint8 image to window using native GDI StretchDIBits (0% GPU compute).
+
+        When `bgr_uint8` already matches the window client resolution (e.g. 3840x2160 Native 4K
+        Half-SBS), performs a direct 1:1 zero-copy unscaled GDI blit. When resolutions differ
+        (e.g. Fast FHD preset, Pure-NPU MPI preset, or Windowed Preview), performs fast AVX2
+        bilinear scaling (`cv2.INTER_LINEAR`) into a reusable buffer to avoid GDI `COLORONCOLOR`
+        nearest-neighbor pixel blockiness.
+        """
         if self.closed:
             return
+        self.user32.GetClientRect(self.hwnd, ctypes.byref(self._rect))
+        dst_w = max(1, self._rect.right - self._rect.left)
+        dst_h = max(1, self._rect.bottom - self._rect.top)
+
         src_h, src_w, _ = bgr_uint8.shape
+        if src_w != dst_w or src_h != dst_h:
+            import cv2
+
+            scaled = getattr(self, "_scaled_buf", None)
+            if scaled is None or scaled.shape[0] != dst_h or scaled.shape[1] != dst_w:
+                scaled = np.empty((dst_h, dst_w, 3), dtype=np.uint8)
+                self._scaled_buf = scaled
+            cv2.resize(bgr_uint8, (dst_w, dst_h), dst=scaled, interpolation=cv2.INTER_LINEAR)
+            bgr_uint8 = scaled
+            src_h, src_w = dst_h, dst_w
+
         stride = src_w * 3
         if stride % 4 != 0:
             pad = 4 - (stride % 4)
@@ -700,10 +722,6 @@ class Win32BorderlessPresenter:
             buf = np.ascontiguousarray(padded)
         else:
             buf = np.ascontiguousarray(bgr_uint8)
-
-        self.user32.GetClientRect(self.hwnd, ctypes.byref(self._rect))
-        dst_w = max(1, self._rect.right - self._rect.left)
-        dst_h = max(1, self._rect.bottom - self._rect.top)
 
         self._bmi.biWidth = src_w
         self._bmi.biHeight = -src_h  # negative height = top-down DIB

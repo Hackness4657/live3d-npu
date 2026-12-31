@@ -191,7 +191,7 @@ def _get_monitor_rect_1based(monitor_index: int) -> Rect:
 class BaseCapture(ABC):
     @abstractmethod
     def get_latest_frame(self) -> Optional[np.ndarray]:
-        """Return latest captured frame as HxWx3 RGB uint8 array, or None."""
+        """Return latest captured frame as contiguous HxWx3 BGR uint8 array, or None."""
 
     @abstractmethod
     def get_capture_rect(self) -> Optional[Rect]:
@@ -215,7 +215,7 @@ class WGCCapture(BaseCapture):
         from windows_capture import Frame, InternalCaptureControl, WindowsCapture
 
         self._lock = threading.Lock()
-        self._latest_rgb: Optional[np.ndarray] = None
+        self._latest_bgr: Optional[np.ndarray] = None
         self._control: Optional[InternalCaptureControl] = None
         self._closed = False
         self._hwnd: Optional[int] = None
@@ -241,9 +241,9 @@ class WGCCapture(BaseCapture):
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl) -> None:
             self._control = capture_control
             bgra = frame.frame_buffer
-            rgb = cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB)
+            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
             with self._lock:
-                self._latest_rgb = rgb
+                self._latest_bgr = bgr
 
         @self._capture.event
         def on_closed() -> None:
@@ -257,7 +257,7 @@ class WGCCapture(BaseCapture):
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
         with self._lock:
-            return self._latest_rgb
+            return self._latest_bgr
 
     def get_capture_rect(self) -> Optional[Rect]:
         if self._is_window_mode and self._hwnd:
@@ -389,7 +389,7 @@ class DXGICapture(BaseCapture):
         import dxcam
 
         self._monitor_rect = _get_monitor_rect_1based(monitor_index_0based + 1)
-        self._cam = dxcam.create(output_idx=monitor_index_0based, output_color="RGB")
+        self._cam = dxcam.create(output_idx=monitor_index_0based, output_color="BGR")
         self._cam.start(target_fps=target_fps, video_mode=True)
 
     def get_latest_frame(self) -> Optional[np.ndarray]:

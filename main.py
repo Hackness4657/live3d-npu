@@ -144,38 +144,45 @@ def _run_self_test() -> int:
 
     print("[SelfTest] CustomTkinter OK.")
 
-    depth_p = get_data_path("models/da2_small_224x392.onnx")
+    depth_fast_p = get_data_path("models/da2_small_168x294.onnx")
+    depth_fast_u8 = get_data_path("models/da2_small_168x294_u8s8.onnx")
+    depth_hd_p = get_data_path("models/da2_small_224x392.onnx")
     stereo_p = get_data_path("models/mpi_stereo_960x540_p13.onnx")
-    print(f"[SelfTest] Depth ONNX exists={depth_p.exists()} ({depth_p})")
-    print(f"[SelfTest] Stereo ONNX exists={stereo_p.exists()} ({stereo_p})")
-    if depth_p.exists() and stereo_p.exists():
+    print(f"[SelfTest] Depth 168x294 ONNX exists={depth_fast_p.exists()} (INT8 u8s8={depth_fast_u8.exists()})")
+    print(f"[SelfTest] Depth 224x392 ONNX exists={depth_hd_p.exists()} | Stereo ONNX exists={stereo_p.exists()}")
+    if depth_fast_p.exists() and stereo_p.exists():
         import numpy as np
 
-        sess_d = ort.InferenceSession(str(depth_p), providers=["CPUExecutionProvider"])
+        sess_d = ort.InferenceSession(str(depth_fast_p), providers=["CPUExecutionProvider"])
         sess_s = ort.InferenceSession(str(stereo_p), providers=["CPUExecutionProvider"])
-        out_d = sess_d.run(None, {"pixel_values": np.zeros((1, 3, 224, 392), dtype=np.float32)})[0]
+        out_d = sess_d.run(None, {"pixel_values": np.zeros((1, 3, 168, 294), dtype=np.float32)})[0]
+        s_disp_shape = [int(x) for x in sess_s.get_inputs()[1].shape]
         out_s = sess_s.run(
             None,
             {
                 "rgb": np.zeros((1, 3, 540, 960), dtype=np.float32),
-                "disp_lo": np.full((1, 1, 224, 392), 0.5, dtype=np.float32),
+                "disp_lo": np.full(s_disp_shape, 0.5, dtype=np.float32),
             },
         )[0]
-        assert out_d.shape == (1, 224, 392) or out_d.squeeze().shape == (224, 392)
+        assert out_d.squeeze().shape == (168, 294), f"Unexpected 168x294 depth shape: {out_d.shape}"
         assert out_s.shape == (1, 3, 540, 1920), f"Unexpected stereo shape: {out_s.shape}"
-        print("[SelfTest] Bundled Depth + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
+        print("[SelfTest] Bundled Fast 168x294 Depth + 13-Plane MPI Stereo ONNX end-to-end inference OK!")
 
     import numpy as np
-    from live3d.npu_pipeline import FastZeroGPUStereoSynthesizer
+    from live3d.npu_pipeline import FastZeroGPUStereoSynthesizer, fit_frame_preserve_aspect
 
-    fast_synth = FastZeroGPUStereoSynthesizer(540, 960)
+    # Verify 1:1 Native 4K Half-SBS (1920x2160 per eye -> 3840x2160 SBS, zero letterbox on 16:9 4K!)
+    src_4k = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    fitted_eye, vp_4k = fit_frame_preserve_aspect(src_4k, 1920, 2160, display_aspect=3840 / 2160)
+    assert fitted_eye.shape == (2160, 1920, 3) and vp_4k == (0.0, 0.0, 1.0, 1.0), f"Bad 4K fit: {vp_4k}"
+    fast_synth = FastZeroGPUStereoSynthesizer(2160, 1920)
     fast_out = fast_synth.synthesize_bgr(
-        np.zeros((540, 960, 3), dtype=np.uint8),
-        np.full((224, 392), 0.5, dtype=np.float32),
+        fitted_eye,
+        np.full((168, 294), 0.5, dtype=np.float32),
         output_mode="half_sbs",
     )
-    assert fast_out.shape == (540, 1920, 3), f"Unexpected fast stereo shape: {fast_out.shape}"
-    print("[SelfTest] FastZeroGPUStereoSynthesizer OK!")
+    assert fast_out.shape == (2160, 3840, 3), f"Unexpected Native 4K fast stereo shape: {fast_out.shape}"
+    print("[SelfTest] Native 4K Half-SBS (3840x2160) FastZeroGPUStereoSynthesizer OK!")
 
     if sys.platform == "win32":
         from live3d.win32_display import Win32BorderlessPresenter, list_monitors
@@ -183,16 +190,15 @@ def _run_self_test() -> int:
         mons = list_monitors()
         pres = Win32BorderlessPresenter(monitor=mons[0], windowed_preview=True)
         try:
-            dummy_sbs = np.zeros((540, 1920, 3), dtype=np.uint8)
-            pres.present(dummy_sbs)
+            pres.present(fast_out)
             pres.poll_events()
         finally:
             pres.close()
-        print("[SelfTest] Win32 64-bit GDI StretchDIBits presenter blit OK!")
+        print("[SelfTest] Win32 64-bit GDI StretchDIBits Native 4K presenter blit OK!")
 
         pres_ct = Win32BorderlessPresenter(monitor=mons[0], windowed_preview=False, click_through=True)
         try:
-            pres_ct.present(dummy_sbs)
+            pres_ct.present(fast_out)
             pres_ct.poll_events()
             ct_ok, ct_ex = pres_ct.verify_click_through_active()
             assert ct_ok, f"Click-through verification failed (ExStyle=0x{ct_ex:08X})"
@@ -234,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inference backend: npu (Auto AMD/Intel NPU), amd_npu, intel_npu, or cpu",
     )
     p.add_argument("--profile", choices=["desktop", "cinema", "gaming"], default="desktop")
-    p.add_argument("--depth-model", type=Path, default=Path("models/da2_small_224x392.onnx"))
+    p.add_argument("--depth-model", type=Path, default=Path("models/da2_small_168x294.onnx"))
     p.add_argument("--stereo-model", type=Path, default=Path("models/mpi_stereo_960x540_p13.onnx"))
     p.add_argument("--output-mode", choices=["half_sbs", "full_sbs", "anaglyph"], default="half_sbs")
     p.add_argument("--osd-mode", choices=["toast", "always", "off"], default="toast")
